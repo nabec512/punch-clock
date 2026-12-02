@@ -64,7 +64,7 @@ def organization(
 
 def write_settings(
     path, supervisors=None, departments=None, members=None, others=None, weekend=None, moved=None,
-    employees=None, payrolls=None, agencies=None, agency_pay=None,
+    employees=None, payrolls=None, agencies=None, agency_pay=None, contractors=None,
 ) -> None:
     """A settings file like the real one, for COMPANY plus any ``others`` by name.
 
@@ -76,6 +76,8 @@ def write_settings(
     settings = {"organizations": {COMPANY: section, **(others or {})}}
     if payrolls is not None:
         settings["payrolls"] = payrolls
+    if contractors is not None:
+        settings["contractors"] = contractors
     if agencies is not None:
         if isinstance(agencies, list):
             agencies = {name: agency_details(name) for name in agencies}
@@ -85,7 +87,7 @@ def write_settings(
 
 
 ACCOUNTING_FILE = "punch-clock-accounting.json"
-ACCOUNTING_KEYS = ("payrolls", "agencies", "agency_pay", "payroll_runs", "accounting_folder")
+ACCOUNTING_KEYS = ("payrolls", "agencies", "contractors", "agency_pay", "payroll_runs", "accounting_folder")
 ACCOUNTING_ORGANIZATION_KEYS = ("employees", "agencies_paid_by")
 
 

@@ -14,9 +14,11 @@ ignored: a misspelled setting would otherwise quietly change someone's pay. Ever
 same file, so it can also name the oldest version of the app allowed to use it.
 
 Who pays each employee is in a second file, the accounting settings, kept where only accounting
-can open it, as it holds everyone's payroll and employee numbers. Department supervisors' PCs never
+can open it, as it holds everyone's payroll and employee numbers, and any cap on the hours the payroll pays. Department supervisors' PCs never
 read it: the weekly reports don't need it. It says, for each employee, a payroll with their
-employee number there, or a staffing agency. That follows the company on the books, not the organization they punch in, so each
+employee number there, or a staffing agency. A contractor is paid through a payroll only up to
+a weekly cap on their hours, and invoices the company for the rest, so their link also names the contractor company that
+is billed for the hours over it. That follows the company on the books, not the organization they punch in, so each
 employee is linked one by one. The payrolls and agencies are listed once at the top, so that a
 misspelled one is caught instead of becoming a payroll of its own. Each agency is listed with the
 company name and email its hours are sent to, and ``agency_pay`` holds the lunch charged per day
@@ -27,6 +29,7 @@ can't be reached, the steps that need it stop.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 from dataclasses import dataclass, field, replace
@@ -45,13 +48,16 @@ DAY_LIST = "Mon, Tue, Wed, Thu, Fri, Sat or Sun"
 MINIMUM_VERSION = "minimum_version"
 PAYROLLS = "payrolls"
 AGENCIES = "agencies"
+CONTRACTORS = "contractors"
 AGENCY_PAY = "agency_pay"
 AGENCIES_PAID_BY = "agencies_paid_by"
 PAYROLL_RUNS = "payroll_runs"
 ACCOUNTING_FOLDER = "accounting_folder"
 EMPLOYEES = "employees"
+WEEKLY_HOURS_CAP = "weekly_hours_cap"  # in an employee's payroll link, in the accounting settings file only
+CONTRACTOR = "contractor"  # in the same link, with the cap: who is billed for the hours over it
 # What goes in the accounting settings file, and never in the shared one.
-ACCOUNTING_SETTINGS = (PAYROLLS, AGENCIES, AGENCY_PAY, PAYROLL_RUNS, ACCOUNTING_FOLDER)
+ACCOUNTING_SETTINGS = (PAYROLLS, AGENCIES, CONTRACTORS, AGENCY_PAY, PAYROLL_RUNS, ACCOUNTING_FOLDER)
 ACCOUNTING_ORGANIZATION_SETTINGS = (EMPLOYEES, AGENCIES_PAID_BY)
 PERIOD_DAYS = 14  # agency staff are paid every two weeks
 ORGANIZATION_SECTIONS = ("supervisors", "department_schedules", "member_schedules")
@@ -65,6 +71,10 @@ class PayLink:
     payroll: str = ""  # spelled as in the file's list of payrolls
     number: str = ""  # their employee number in that payroll, which is only unique within it
     agency: str = ""  # spelled as in the file's list of agencies
+    # A contractor: paid through the payroll only up to ``cap`` minutes a week, all as regular hours. The hours over it are
+    # billed to ``contractor``, spelled as in the file's list of contractors, instead. Both are set, or neither.
+    cap: Optional[int] = None
+    contractor: str = ""
 
 
 @dataclass(frozen=True)
@@ -117,6 +127,7 @@ class Settings:
     note: str = ""  # set when these came from the copy on this PC
     payrolls: tuple[str, ...] = ()
     agencies: dict[str, Agency] = field(default_factory=dict)  # by name, as listed
+    contractors: tuple[str, ...] = ()  # the companies billed for contractors' hours over their weekly caps
     agency_pay: Optional[AgencyPay] = None  # set whenever any agency is listed
     # Each payroll button's name, and the keys of the organizations whose files it reads, as organization_key gives
     # them. Empty for a single button that reads every organization.
@@ -328,11 +339,11 @@ def _belongs_in_accounting(what: str) -> LayoutMistake:
     )
 
 
-def _pay_section(name: str, entry: object, payrolls: dict[str, str], agencies: dict[str, str],
-                 numbers: dict[tuple[str, int], tuple[str, str]]) -> tuple[dict[str, PayLink], str]:
+def _pay_section(name: str, entry: object, payrolls: dict[str, str], agencies: dict[str, str], contractors: dict[str, str],
+                 numbers: dict[tuple[str, int], tuple[str, str, Optional[int], str]]) -> tuple[dict[str, PayLink], str]:
     """An organization's section of the accounting settings file: who pays each member, and who sends agency hours."""
     entry = _known(entry, name, (), ACCOUNTING_ORGANIZATION_SETTINGS)
-    employees = _pay_links(entry.get(EMPLOYEES, {}), f"{name}, {EMPLOYEES}", payrolls, agencies, numbers)
+    employees = _pay_links(entry.get(EMPLOYEES, {}), f"{name}, {EMPLOYEES}", payrolls, agencies, contractors, numbers)
     paid_by = entry.get(AGENCIES_PAID_BY)
     if paid_by is not None and (not isinstance(paid_by, str) or not paid_by.strip()):
         raise LayoutMistake(f"{name}: {AGENCIES_PAID_BY} must be a company name in quotes.")
@@ -345,7 +356,7 @@ def _pay_section(name: str, entry: object, payrolls: dict[str, str], agencies: d
 
 
 def _names(value: object, section: str) -> dict[str, str]:
-    """The payrolls or agencies listed at the top of the file, by organization_key, spelled as listed."""
+    """The payrolls, agencies or contractors listed at the top of the file, by organization_key, spelled as listed."""
     if not isinstance(value, list) or not all(isinstance(name, str) and name.strip() for name in value):
         raise LayoutMistake(f'{section} should list names in quotes between square brackets, like ["First", "Second"].')
     names: dict[str, str] = {}
@@ -422,6 +433,18 @@ def _listed(value: object, where: str, listed: dict[str, str], section: str) -> 
     )
 
 
+def _weekly_cap(value: object, where: str) -> int:
+    """The most hours a week the payroll pays this person, in quarter hours, kept as minutes."""
+    number = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    quarters = value * 60 / BLOCK_MINUTES if number else 0
+    if round(quarters) < 1 or abs(quarters - round(quarters)) > 1e-6:
+        raise LayoutMistake(
+            f"{where}: {WEEKLY_HOURS_CAP} must be the most hours a week the payroll pays them, as a number without quotes, "
+            "above 0 and in steps of 0.25, like 30 or 37.5."
+        )
+    return round(quarters) * BLOCK_MINUTES
+
+
 def _employee_number(value: object, where: str) -> str:
     """Kept as written, as text, in case a payroll's numbers start with a zero."""
     text = str(value).strip() if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
@@ -431,17 +454,23 @@ def _employee_number(value: object, where: str) -> str:
 
 
 def _pay_links(
-    entry: object, where: str, payrolls: dict[str, str], agencies: dict[str, str], numbers: dict[tuple[str, int], tuple[str, str]]
+    entry: object, where: str, payrolls: dict[str, str], agencies: dict[str, str], contractors: dict[str, str],
+    numbers: dict[tuple[str, int], tuple[str, str, Optional[int], str]],
 ) -> dict[str, PayLink]:
     """Who pays each listed member. ``numbers`` holds the employee numbers given out so far in the whole file."""
     links = {}
     for code, link in _section(entry, where).items():
         here = f"{where}, {code.strip()}"
-        link = _known(link, here, ("name",), ("payroll", "number", "agency"))
+        link = _known(link, here, ("name",), ("payroll", "number", "agency", WEEKLY_HOURS_CAP, CONTRACTOR))
         if not isinstance(link["name"], str) or not link["name"].strip():
             raise LayoutMistake(f"{here}: name must be their name in quotes, as their payroll or agency knows them.")
         name = " ".join(link["name"].split())
         if "agency" in link:
+            if WEEKLY_HOURS_CAP in link or CONTRACTOR in link:
+                raise LayoutMistake(
+                    f"{here}: {WEEKLY_HOURS_CAP} and {CONTRACTOR} are for someone paid through a payroll. "
+                    "An agency is paid for all their hours."
+                )
             if "payroll" in link or "number" in link:
                 raise LayoutMistake(
                     f"{here}: someone is paid through a payroll or through an agency, not both. "
@@ -458,13 +487,26 @@ def _pay_links(
         # Two people with one number would have one person's hours paid to the other. One person can have two
         # member codes, though, after moving organization: the old one for the weeks before, the new one after.
         # So the same number is allowed under the same name, and the payroll files refuse it if both have hours.
-        taken, owner = numbers.setdefault((payroll, int(number)), (here, name))
+        if (WEEKLY_HOURS_CAP in link) != (CONTRACTOR in link):
+            missing, given = (CONTRACTOR, WEEKLY_HOURS_CAP) if WEEKLY_HOURS_CAP in link else (WEEKLY_HOURS_CAP, CONTRACTOR)
+            raise LayoutMistake(
+                f"{here}: {given} needs {missing} too. A contractor has a cap on the hours the payroll pays, and the "
+                "company billed for the hours over it. Give both, or neither."
+            )
+        cap = _weekly_cap(link[WEEKLY_HOURS_CAP], here) if WEEKLY_HOURS_CAP in link else None
+        contractor = _listed(link[CONTRACTOR], f"{here}, {CONTRACTOR}", contractors, CONTRACTORS) if CONTRACTOR in link else ""
+        taken, owner, other_cap, other_contractor = numbers.setdefault((payroll, int(number)), (here, name, cap, contractor))
         if taken != here and organization_key(owner) != organization_key(name):
             raise LayoutMistake(
                 f"Employee number {number} in {payroll} is given to both {taken} ({owner}) and {here} ({name}). "
                 "Two people can't share a number. If it's one person who moved organization, give both the same name."
             )
-        links[_key(code)] = PayLink(name, payroll, number)
+        if taken != here and (other_cap, other_contractor) != (cap, contractor):
+            raise LayoutMistake(
+                f"{here} and {taken} are the same person in {payroll} (number {number}), so both need the same "
+                f"{WEEKLY_HOURS_CAP} and {CONTRACTOR}, or neither."
+            )
+        links[_key(code)] = PayLink(name, payroll, number, cap=cap, contractor=contractor)
     return links
 
 
@@ -538,12 +580,13 @@ def _parse_accounting(data: bytes, path: Path, shared: Settings) -> Settings:
     payrolls = _names(settings.get(PAYROLLS, []), PAYROLLS)
     agency_list = _agencies(settings.get(AGENCIES, {}))
     agencies = {key: agency.name for key, agency in agency_list.items()}
+    contractors = _names(settings.get(CONTRACTORS, []), CONTRACTORS)
     if agency_list and AGENCY_PAY not in settings:
         raise LayoutMistake(
             f'The file lists agencies, so it needs "{AGENCY_PAY}" beside them, with lunch_per_day and period_starts.'
         )
     agency_pay = _agency_pay(settings[AGENCY_PAY]) if AGENCY_PAY in settings else None
-    numbers: dict[tuple[str, int], tuple[str, str]] = {}
+    numbers: dict[tuple[str, int], tuple[str, str, Optional[int], str]] = {}
     organizations = dict(shared.organizations)
     for name, entry in _section(settings.get("organizations", {}), "organizations").items():
         key = organization_key(name)
@@ -553,12 +596,13 @@ def _parse_accounting(data: bytes, path: Path, shared: Settings) -> Settings:
                 f'"{name.strip()}" isn\'t one of the organizations in the shared settings file, so check its spelling. '
                 f"Organizations there: {listed}."
             )
-        employees, paid_by = _pay_section(name, entry, payrolls, agencies, numbers)
+        employees, paid_by = _pay_section(name, entry, payrolls, agencies, contractors, numbers)
         organizations[key] = replace(organizations[key], employees=employees, agencies_paid_by=paid_by)
     return replace(
         shared,
         organizations=organizations,
         payrolls=tuple(payrolls.values()),
+        contractors=tuple(contractors.values()),
         agencies={a.name: a for a in agency_list.values()},
         agency_pay=agency_pay,
         payroll_runs=_payroll_runs(settings.get(PAYROLL_RUNS, {}), organizations),

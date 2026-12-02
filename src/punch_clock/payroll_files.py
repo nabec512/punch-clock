@@ -13,6 +13,11 @@ by hand is deleted. Accounting imports these before keying holidays, sick days a
 Anything that would make a file wrong stops the run, and nothing is written: someone not linked,
 a file found twice, or a file with hours that can't be used yet. A summary beside the files gives
 each payroll's people and totals, to check against PowerPay after the import.
+
+A contractor, someone with a weekly_hours_cap and a contractor company in the accounting settings file, is paid
+through payroll up to that many hours a week, all as regular hours, and invoices the company for the rest. Their lines
+hold only the hours up to the cap, and one more PDF for each contractor company lists the hours over it, to check against that
+company's invoice. They're made in the same run, so they always agree with the payroll files.
 """
 from __future__ import annotations
 
@@ -20,7 +25,7 @@ import csv
 import re
 import shutil
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
@@ -28,6 +33,8 @@ from typing import Iterable, Optional
 from punch_clock import archive, settings
 from punch_clock.approved_hours import ApprovedEmployee, ApprovedFile
 from punch_clock.assignments import safe_file_name
+from punch_clock.contractor_report import write_contractor_pdf
+from punch_clock.hours import split_at_cap
 from punch_clock.jibble_export import UnsupportedExport
 from punch_clock.returned_files import check_output, missing_files, new_folder, read_returned_files, shown_path, week_label
 
@@ -51,6 +58,20 @@ class PayrollLine:
     regular: int  # minutes
     overtime: int
     organization: str  # the Jibble organization they punch in, for the summary
+    cap: Optional[int] = None  # a contractor's weekly cap in minutes; regular is then what's paid, up to it, and overtime is 0
+    contractor: str = ""  # the company billed for the hours over the cap
+    over: int = 0  # the minutes over the cap, which the payroll doesn't pay
+
+
+@dataclass(frozen=True)
+class ContractorFile:
+    contractor: str
+    path: Path
+    lines: tuple[PayrollLine, ...]  # each person with hours over their cap
+
+    @property
+    def over(self) -> int:
+        return sum(line.over for line in self.lines)
 
 
 @dataclass(frozen=True)
@@ -75,6 +96,7 @@ class PayrollResult:
     run: Optional[str]  # the payroll button's name, or None for every organization
     payrolls: tuple[PayrollFile, ...]
     summary: Path
+    contractors: tuple[ContractorFile, ...]
     files: tuple[ApprovedFile, ...]  # the review files read
     warnings: tuple[str, ...]
 
@@ -147,7 +169,9 @@ def collect(
             if employee.override is not None:
                 overridden.append(_override_warning(employee, link.name, file.start))
             by_payroll[link.payroll].append(
-                PayrollLine(link.name, link.number, employee.regular or 0, employee.overtime or 0, file.company)
+                PayrollLine(
+                    link.name, link.number, employee.regular or 0, employee.overtime or 0, file.company, link.cap, link.contractor
+                )
             )
     if unlinked:
         raise UnsupportedExport(
@@ -161,7 +185,18 @@ def collect(
             "\n\n" + "\n".join(problems)
         )
     warnings = _numbers_in_two_places(by_payroll)
+    # After that, so someone left out to be entered by hand doesn't get hours billed to a contractor.
+    for lines in by_payroll.values():
+        lines[:] = [_capped(line) for line in lines]
     return by_payroll, warnings + overridden
+
+
+def _capped(line: PayrollLine) -> PayrollLine:
+    """A contractor's line with only the hours up to their weekly cap, all regular, and the rest as the hours over it."""
+    if line.cap is None:
+        return line
+    paid, over = split_at_cap(line.regular + line.overtime, line.cap)
+    return replace(line, regular=paid, overtime=0, over=over)
 
 
 def _override_warning(employee: ApprovedEmployee, name: str, start: date) -> str:
@@ -212,9 +247,26 @@ def _write_csv(path: Path, lines: list[PayrollLine]) -> None:
                 writer.writerow((name, line.number, OVERTIME_CODE, hours_text(line.overtime), WEEKLY))
 
 
+def contractor_lines(payrolls: Iterable[PayrollFile]) -> dict[str, list[PayrollLine]]:
+    """Each contractor company and the people with hours over their cap to bill it for, by organization and name."""
+    found: dict[str, list[PayrollLine]] = {}
+    for payroll in payrolls:
+        for line in payroll.lines:
+            if line.over:
+                found.setdefault(line.contractor, []).append(line)
+    return {
+        contractor: sorted(lines, key=lambda line: (line.organization.casefold(), line.name.casefold()))
+        for contractor, lines in sorted(found.items())
+    }
+
+
+def contractor_file_name(contractor: str, start: date) -> str:
+    return safe_file_name(f"Contractor hours - {contractor} {start}") + ".pdf"
+
+
 def summary_text(
     start: date, payrolls: list[PayrollFile], files: list[ApprovedFile], warnings: list[str], folder: Path,
-    run: Optional[str] = None,
+    run: Optional[str] = None, contractors: Iterable[ContractorFile] = (),
 ) -> str:
     lines = [f"{run + ' p' if run else 'P'}ayroll hours for {week_label(start)}", ""]
     lines += ["Hours are decimals: 7.75 is 7 hours 45 minutes. RT is regular hours, OT is overtime.", ""]
@@ -224,10 +276,21 @@ def summary_text(
             f"{hours_text(payroll.overtime)} OT. File: {payroll.path.name}"
         )
         for line in payroll.lines:
+            capped = (
+                f"   capped at {hours_text(line.cap)}, {hours_text(line.over)} billed to {line.contractor}" if line.over else ""
+            )
             lines.append(
                 f"  {line.number:>6}  {line.name:<30} {hours_text(line.regular):>7} RT {hours_text(line.overtime):>7} OT"
-                f"   {line.organization}"
+                f"   {line.organization}{capped}"
             )
+        lines.append("")
+    for contractor in contractors:
+        lines.append(
+            f"{contractor.contractor}: {len(contractor.lines)} {'person' if len(contractor.lines) == 1 else 'people'}, "
+            f"{hours_text(contractor.over)} hours over their weekly caps, to bill. Not in the payroll files. "
+            f"File: {contractor.path.name}"
+        )
+        lines += [f"  {line.name:<30} {hours_text(line.over):>7} hours   {line.organization}" for line in contractor.lines]
         lines.append("")
     lines += ["Supervisor files read:", *(f"  {shown_path(file.path, folder)}" for file in files)]
     if warnings:
@@ -298,7 +361,10 @@ def make_payroll_files(
     label = f"{safe_file_name(run)} " if run else ""
     output = new_folder(parent, f"{FOLDER_PREFIX} {label}{start} to {start + timedelta(days=6)}")
     summary_name = f"Payroll summary {start}.txt"
-    check_output(output.with_name(output.name + ".tmp"), [_file_name(payroll, start) for payroll in paid] + [summary_name])
+    # Only a contractor with hours over their caps gets a file, so it's known now which names to check.
+    billed = contractor_lines(PayrollFile(payroll, output, tuple(lines)) for payroll, lines in paid.items())
+    names = [_file_name(payroll, start) for payroll in paid] + [contractor_file_name(c, start) for c in billed] + [summary_name]
+    check_output(output.with_name(output.name + ".tmp"), names)
     building = output.with_name(output.name + ".tmp")
     building.mkdir()
     payrolls = []
@@ -308,9 +374,16 @@ def make_payroll_files(
             name = _file_name(payroll, start)
             _write_csv(building / name, lines)
             payrolls.append(PayrollFile(payroll, output / name, tuple(lines)))
-        (building / summary_name).write_text(summary_text(start, payrolls, files, warnings, folder, run), encoding="utf-8")
+        contractors = []
+        for contractor, lines in contractor_lines(payrolls).items():
+            name = contractor_file_name(contractor, start)
+            write_contractor_pdf(contractor, start, lines, building / name)
+            contractors.append(ContractorFile(contractor, output / name, tuple(lines)))
+        (building / summary_name).write_text(
+            summary_text(start, payrolls, files, warnings, folder, run, contractors), encoding="utf-8"
+        )
         building.rename(output)
     except BaseException:
         shutil.rmtree(building, ignore_errors=True)
         raise
-    return PayrollResult(output, start, run, tuple(payrolls), output / summary_name, tuple(files), tuple(warnings))
+    return PayrollResult(output, start, run, tuple(payrolls), output / summary_name, tuple(contractors), tuple(files), tuple(warnings))

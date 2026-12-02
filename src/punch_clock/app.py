@@ -138,6 +138,13 @@ def payroll_summary(result: PayrollResult) -> str:
             f"  {payroll.path.name}: {_employees(len(payroll.lines))}, {hours_text(payroll.regular)} regular hours, "
             f"{hours_text(payroll.overtime)} overtime"
         )
+    if result.contractors:
+        lines.append("")
+        lines += [
+            f"  {contractor.path.name}: {_employees(len(contractor.lines))}, {hours_text(contractor.over)} hours over the "
+            "weekly cap, to bill. Not in the PowerPay files."
+            for contractor in result.contractors
+        ]
     lines += [
         "",
         f"Read {_files(len(result.files))}. Import each file into its payroll's run in PowerPay first, then key "

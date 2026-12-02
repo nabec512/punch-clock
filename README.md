@@ -157,6 +157,8 @@ Where each company's accounting makes its own payroll files, `payroll_runs` in t
 4. In PowerPay, import each file into its payroll's run, with the Employee Timesheet custom import template. **Import first, then key holidays, sick days and vacation:** an import replaces everything already keyed in that run for each person in the file.
 5. Check the totals in PowerPay against the summary.
 
+A **contractor** is paid through payroll only up to a weekly cap on their hours, and invoices the company for the rest. Someone with a `weekly_hours_cap` and a `contractor` in the accounting settings file has every hour up to the cap in the payroll file as regular hours (`RT`), even hours that would have been overtime, and never an `OT` line. The hours over the cap aren't in the payroll files. Each contractor company with hours over gets its own PDF in the same folder, `Contractor hours - <contractor> <Monday>.pdf`, naming the company and the week and listing each person's name, employee number, organization and hours over the cap, with a total, to check against that company's invoice. It's made in the same run as the payroll files, so the two always agree, and only when someone is over. The cap is on the week's total approved hours, so a week total typed by the supervisor is capped too. With payroll runs, each run's folder has only its own people. Someone left out because they have hours under two codes in one week isn't billed either: enter their hours by hand. Contractors are paid weekly, like everyone on payroll. The cap only covers punched hours, as holidays, sick days and vacation are keyed in PowerPay afterwards.
+
 Each line starts with the person's name, so accounting can tell who it is. PowerPay ignores it, and it's written in plain letters, without accents or commas, as the import may not handle them: `ŻAK, ŁUCJA` becomes `ZAK LUCJA`. The summary keeps names as written. Each file has a line of regular hours (earning code `RT`) for each person with hours that week, and a line of overtime (`OT`) for anyone who worked any, as decimals, so 7.75 is 7 hours 45 minutes. Someone with no hours isn't listed, so nothing keyed for them is replaced. Agency staff are left out. A payroll's file can include people from several Jibble organizations.
 
 It stops, and makes nothing, if:
@@ -258,7 +260,7 @@ Nothing about the company's people is in the app or this repository, because bot
 | File | Holds | Kept where |
 |---|---|---|
 | The **settings file** | Each organization's supervisors and work schedules | A shared drive every PC that makes the weekly reports can reach |
-| The **accounting settings file** | Who pays each employee, the payrolls and agencies, the payroll buttons and the accounting folder | Somewhere only accounting can open, such as the accounting server |
+| The **accounting settings file** | Who pays each employee, any weekly cap on their paid hours and the contractor billed for the rest, the payrolls, agencies and contractors, the payroll buttons and the accounting folder | Somewhere only accounting can open, such as the accounting server |
 
 A department supervisor's PC only ever reads the settings file. Nothing about pay is on it, or copied to it.
 
@@ -321,12 +323,14 @@ It names organizations exactly as the settings file does, but only to say who pa
     "Example Co.": {
       "employees": {
         "AB-1": { "name": "BROWN, ALEX", "payroll": "Example Payroll", "number": "1042" },
-        "CD-1": { "name": "Casey Diaz", "agency": "Example Staffing" }
+        "CD-1": { "name": "Casey Diaz", "agency": "Example Staffing" },
+        "EF-1": { "name": "FOX, EDEN", "payroll": "Example Payroll", "number": "1043", "weekly_hours_cap": 40, "contractor": "Example Contracting" }
       },
       "agencies_paid_by": "Example Co. Inc."
     }
   },
   "payrolls": ["Example Payroll", "Second Payroll"],
+  "contractors": ["Example Contracting"],
   "agencies": {
     "Example Staffing": { "legal_name": "1234-5678 Example Inc.", "contact": "hours@example.com" }
   },
@@ -339,9 +343,10 @@ It names organizations exactly as the settings file does, but only to say who pa
 | Key | Meaning |
 |---|---|
 | `organizations` | Optional. A section for any organization whose people are listed, spelled as in the settings file |
-| `employees` | In an organization's section. Who pays each employee, by Jibble member code. See [Who pays each employee](#who-pays-each-employee) |
+| `employees` | In an organization's section. Who pays each employee, by Jibble member code, and any weekly cap on their paid hours with the contractor billed for the rest. See [Who pays each employee](#who-pays-each-employee) |
 | `agencies_paid_by` | In an organization's section. The company that sends its agency staff hours to their agency, as it should appear after FROM. Needed once the organization has anyone with an agency under `employees` |
 | `payrolls` | Every payroll named under `employees`, each written once |
+| `contractors` | Every contractor company named under `employees`, each written once, as a name in quotes |
 | `agencies` | Every staffing agency named under `employees`, each written once, with the `legal_name` and the `contact` email its hours are sent to |
 | `agency_pay` | Needed beside `agencies`. `lunch_per_day` is the dollars charged for each scheduled day an agency employee works, as a number. `period_starts` is the Monday any agency pay period started, as `"year-month-day"`. Every period is two weeks from there, so it only changes if the cycle does. See [Agency payday](#agency-payday) |
 | `payroll_runs` | Optional. A payroll button for each name, reading only the organizations listed under it. Every organization in the settings file must be in exactly one. A payroll that pays people in two of them gets a file from each, and both are imported. See [Payroll files](#payroll-files) |
@@ -360,14 +365,20 @@ Some employees are on a different company's books from the organization they pun
 
 - **Through a payroll:** `name`, `payroll` and `number`. The number is their employee number in that payroll, in quotes. Numbers only need to be unique within a payroll, but one number can't be given to two people in the same payroll anywhere in the file.
 
+  Optionally, for a contractor, add `weekly_hours_cap` and `contractor` together: the most hours a week the payroll pays them, as a number in quarter hours without quotes, like `40` or `37.5`, and the company that bills for the rest, spelled as in `contractors`. Either one without the other is refused, and so is a cap on someone paid through an agency. One employee has one contractor, and someone with two member codes and one number must have the same cap and contractor under both. See [Payroll files](#payroll-files).
+
+  ```json
+  "AB-1": { "name": "BROWN, ALEX", "payroll": "Example Payroll", "number": "1042", "weekly_hours_cap": 40, "contractor": "Example Contracting" }
+  ```
+
   **Someone who moves organization or payroll** needs their links changed in a set order, so that older weeks still go where they were paid. See [When someone changes payroll or organization](#when-someone-changes-payroll-or-organization).
 - **Through an agency:** `name` and `agency`. The agency is sent their hours and bills for them.
 
-`name` is the person's name as the payroll or agency knows them, which can differ from Jibble's. Each payroll and agency must also be listed in `payrolls` or `agencies` at the top of the file, so a misspelled one is refused instead of being treated as a new one. Each agency is listed with where its hours go, and an organization with anyone from an agency says, in `agencies_paid_by`, which company sends them. That doesn't depend on where people punch: two organizations can name the same company.
+`name` is the person's name as the payroll or agency knows them, which can differ from Jibble's. Each payroll, agency and contractor must also be listed in `payrolls`, `agencies` or `contractors` at the top of the file, so a misspelled one is refused instead of being treated as a new one. Each agency is listed with where its hours go, and an organization with anyone from an agency says, in `agencies_paid_by`, which company sends them. That doesn't depend on where people punch: two organizations can name the same company.
 
 Once anyone is listed, the window and the Validation file name everyone in the reports who isn't, so a new hire can be added before payday. These links decide who goes in each [payroll file](#payroll-files) and in each agency's file on [Agency payday](#agency-payday).
 
-Set `minimum_version` to `"0.11.0"` when adding them, as older versions refuse a file with them.
+Set `minimum_version` to `"0.11.0"` when adding them, as older versions refuse a file with them, and `"0.12.0"` when adding a `weekly_hours_cap` or `contractors`.
 
 An export from an organization with no section of its own is refused, with a message giving its name exactly as the export spells it, so it never gets another organization's supervisors or hours. To process it, add a section with that name. Settings files from before version 0.6.0 have no sections. The app refuses them and says how to fix them: put the existing `supervisors`, `department_schedules` and `member_schedules` inside a section named for their organization.
 

@@ -136,6 +136,15 @@ def week_hours_from_total(total: int, scheduled_minutes: int) -> WeekHours:
     return WeekHours(regular, total - regular, total, 0, scheduled_minutes)
 
 
+def split_at_cap(total: int, cap: int) -> tuple[int, int]:
+    """A contractor's week total in minutes as (paid through payroll, billed to the contractor company).
+
+    The payroll pays up to the cap, all as regular hours whatever the schedule made of them, and the rest is billed.
+    """
+    paid = min(total, cap)
+    return paid, total - paid
+
+
 def made_up_minutes(regular: int, overtime: int, full_minutes: int) -> int:
     """Overtime moved to regular hours, so a short day elsewhere in the week doesn't leave the week short."""
     return min(overtime, max(0, full_minutes - regular))

@@ -1,9 +1,11 @@
 """Each payroll's PowerPay import file for one week, from the returned review files. All values are fictional."""
+import re
 import shutil
 from datetime import date, timedelta
 
 import openpyxl
 import pytest
+from pypdf import PdfReader
 from sample_export import COMPANY, WEEK_START, Person, build_workbook, organization, update_accounting, write_settings
 from test_review_flow import Sheet
 
@@ -46,7 +48,7 @@ EMPLOYEES = {
 }
 
 
-def setup_settings(employees=EMPLOYEES, others=None):
+def setup_settings(employees=EMPLOYEES, others=None, contractors=("Bay Contracting",)):
     write_settings(
         settings.file_path(),
         {"Paint": "Bea Boss", "Office": "Ola Office"},
@@ -55,6 +57,7 @@ def setup_settings(employees=EMPLOYEES, others=None):
         employees=employees,
         payrolls=["Main Payroll", "Second Payroll", "Third Payroll"],
         agencies=["Temp Staffing Inc."],
+        contractors=list(contractors),
         others=others,
     )
 
@@ -449,3 +452,178 @@ def test_payroll_run_mistakes_are_refused(tmp_path, runs, message):
 def test_the_window_has_a_button_per_payroll_run():
     assert payroll_button_names(["EXAMPLE", "OTHER"]) == [("EXAMPLE Payroll Files...", "EXAMPLE"), ("OTHER Payroll Files...", "OTHER")]
     assert payroll_button_names([]) == [("Make the payroll files...", None)]
+
+
+# --- Contractors: paid up to a weekly cap, with the rest billed to their company ----------------------
+
+CONTRACTOR_FILE = "Contractor hours - Bay Contracting 2026-03-02.pdf"
+
+
+def capped_eve(cap, contractor="Bay Contracting"):
+    """Eve punches 46 hours: 9 on Monday, 8 on Tuesday to Friday and 5 on Saturday, which is all overtime."""
+    return {**EMPLOYEES, "ES-1": {**EMPLOYEES["ES-1"], "weekly_hours_cap": cap, "contractor": contractor}}
+
+
+def contractor_text(path):
+    """The whole PDF as one line of text."""
+    return " ".join(" ".join(page.extract_text().split()) for page in PdfReader(path).pages)
+
+
+def contractor_rows(path):
+    """Each row of the table as (employee, number, organization, hours), then the total's hours, as text."""
+    text = contractor_text(path).split("Hours over the weekly cap ")[1].split(" Punch Clock ")[0]
+    total = text.split(" Total ")[1]
+    people = re.findall(r"(\S.*?, .*?) (\d+) (.*?) (\d+\.\d\d)(?= [A-Z]|$| Total)", text.split(" Total ")[0])
+    return [(name, number, organization, hours) for name, number, organization, hours in people], total
+
+
+def test_a_contractors_hours_over_the_cap_are_billed_to_their_company_and_the_rest_is_paid_as_regular(returned):
+    folder, _ = returned
+    setup_settings(capped_eve(44))
+    result = make_payroll_files(folder, today=NEXT_WEDNESDAY)
+    # 46 hours with a cap of 44: all 44 go to payroll as regular hours, with no overtime line.
+    assert read(result.folder / "Second Payroll 2026-03-02.csv")[1:] == ["STAFF EVE,12,RT,44.00,1"]
+    assert [(p.payroll, p.regular, p.overtime) for p in result.payrolls] == [("Main Payroll", 2400, 0), ("Second Payroll", 2640, 0)]
+    assert sorted(p.name for p in result.folder.iterdir()) == [
+        CONTRACTOR_FILE, "Main Payroll 2026-03-02.csv", "Payroll summary 2026-03-02.txt", "Second Payroll 2026-03-02.csv",
+    ]
+    assert [(c.contractor, c.path.name, c.over) for c in result.contractors] == [("Bay Contracting", CONTRACTOR_FILE, 120)]
+    assert contractor_rows(result.folder / CONTRACTOR_FILE) == ([("STAFF, EVE", "12", COMPANY, "2.00")], "2.00")
+
+
+def test_the_contractor_pdf_says_who_and_what_week_and_has_no_mention_of_overtime(returned):
+    folder, _ = returned
+    setup_settings(capped_eve(44))
+    result = make_payroll_files(folder, today=NEXT_WEDNESDAY)
+    text = contractor_text(result.folder / CONTRACTOR_FILE)
+    assert text.startswith("Bay Contracting: hours to bill Mon Mar 2 to Sun Mar 8, 2026")
+    assert "7.75 is 7 hours 45 minutes" in text and "overtime" not in text.lower()
+    assert "Employee Employee number Organization Hours over the weekly cap STAFF, EVE 12 Example Co. 2.00 Total 2.00" in text
+    assert len(PdfReader(result.folder / CONTRACTOR_FILE).pages) == 1
+
+
+def test_a_long_contractor_list_runs_over_to_more_pages_with_the_total_on_the_last(tmp_path):
+    from punch_clock.contractor_report import write_contractor_pdf
+    from punch_clock.payroll_files import PayrollLine
+
+    lines = [PayrollLine(f"PERSON, NO{n}", str(n), 0, 0, COMPANY, 2400, "Bay Contracting", 60) for n in range(1, 72)]
+    write_contractor_pdf("Bay Contracting", WEEK_START, lines, tmp_path / "long.pdf")
+    pages = [" ".join(p.extract_text().split()) for p in PdfReader(tmp_path / "long.pdf").pages]
+    assert len(pages) == 3 and " Total 71.00" in pages[-1] and all("Total" not in p for p in pages[:-1])
+    assert "PERSON, NO71" in pages[-1] and "PERSON, NO1 " in pages[0]
+
+
+def test_a_contractor_under_their_cap_is_paid_everything_as_regular_and_nothing_is_billed(returned):
+    folder, _ = returned
+    setup_settings(capped_eve(50))
+    result = make_payroll_files(folder, today=NEXT_WEDNESDAY)
+    assert read(result.folder / "Second Payroll 2026-03-02.csv")[1:] == ["STAFF EVE,12,RT,46.00,1"]  # no OT line
+    assert result.contractors == () and not any(p.name.startswith("Contractor") for p in result.folder.iterdir())
+
+
+def test_a_contractor_exactly_at_their_cap_has_nothing_billed(returned):
+    folder, _ = returned
+    setup_settings(capped_eve(46))
+    result = make_payroll_files(folder, today=NEXT_WEDNESDAY)
+    assert read(result.folder / "Second Payroll 2026-03-02.csv")[1:] == ["STAFF EVE,12,RT,46.00,1"]
+    assert result.contractors == ()
+
+
+def test_a_cap_below_the_regular_hours_bills_the_rest_without_any_overtime_pay(returned):
+    folder, _ = returned
+    setup_settings(capped_eve(30))
+    result = make_payroll_files(folder, today=NEXT_WEDNESDAY)
+    assert read(result.folder / "Second Payroll 2026-03-02.csv")[1:] == ["STAFF EVE,12,RT,30.00,1"]
+    assert contractor_rows(result.folder / CONTRACTOR_FILE) == ([("STAFF, EVE", "12", COMPANY, "16.00")], "16.00")
+
+
+def test_a_typed_week_total_is_what_the_cap_applies_to(returned):
+    folder, week = returned
+    setup_settings(capped_eve(40))
+    Sheet(review_file(week, "Bea Boss")).set("Eve Staff", WEEK_TOTAL, OVERRIDE, 47.25).save()
+    result = make_payroll_files(folder, today=NEXT_WEDNESDAY)
+    assert read(result.folder / "Second Payroll 2026-03-02.csv")[1:] == ["STAFF EVE,12,RT,40.00,1"]
+    assert contractor_rows(result.folder / CONTRACTOR_FILE)[1] == "7.25"
+
+
+def test_the_summary_and_the_window_say_who_is_billed(returned):
+    folder, _ = returned
+    setup_settings(capped_eve(44))
+    result = make_payroll_files(folder, today=NEXT_WEDNESDAY)
+    text = result.summary.read_text(encoding="utf-8")
+    assert "capped at 44.00, 2.00 billed to Bay Contracting" in text
+    assert f"Bay Contracting: 1 person, 2.00 hours over their weekly caps, to bill. Not in the payroll files. File: {CONTRACTOR_FILE}" in text
+    assert "STAFF, EVE" in text.split("Bay Contracting: 1 person")[1]
+    window = payroll_summary(result)
+    assert f"{CONTRACTOR_FILE}: 1 employee, 2.00 hours over the weekly cap, to bill. Not in the PowerPay files." in window
+
+
+def test_nothing_about_contractors_without_any(returned):
+    folder, _ = returned
+    result = make_payroll_files(folder, today=NEXT_WEDNESDAY)
+    assert "billed" not in result.summary.read_text(encoding="utf-8") and "Contractor" not in payroll_summary(result)
+
+
+def test_a_contractor_with_no_hours_is_left_out_like_anyone_else(returned):
+    folder, _ = returned
+    setup_settings({**EMPLOYEES, "FS-1": {**EMPLOYEES["FS-1"], "weekly_hours_cap": 20, "contractor": "Bay Contracting"}})
+    result = make_payroll_files(folder, today=NEXT_WEDNESDAY)
+    assert result.contractors == () and read(result.folder / "Main Payroll 2026-03-02.csv")[1:] == ["STAFF CY,7,RT,40.00,1"]
+
+
+def test_each_contractor_company_gets_its_own_file(tmp_path):
+    employees = {
+        **capped_eve(44),
+        "CS-1": {**EMPLOYEES["CS-1"], "weekly_hours_cap": 38.25, "contractor": "Harbor Staffing"},
+    }
+    setup_settings(employees, contractors=("Bay Contracting", "Harbor Staffing"))
+    source = tmp_path / "export.xlsx"
+    build_workbook(crew()).save(source)
+    process_export(source, tmp_path)
+    result = make_payroll_files(tmp_path, today=NEXT_WEDNESDAY)
+    assert [(c.contractor, c.over) for c in result.contractors] == [("Bay Contracting", 120), ("Harbor Staffing", 105)]
+    harbor = contractor_rows(result.folder / "Contractor hours - Harbor Staffing 2026-03-02.pdf")
+    assert harbor == ([("STAFF, CY", "7", COMPANY, "1.75")], "1.75")
+    assert read(result.folder / "Main Payroll 2026-03-02.csv")[1:] == ["STAFF CY,7,RT,38.25,1"]
+
+
+def test_someone_left_out_for_hours_under_two_codes_is_not_billed(tmp_path):
+    link = {"name": "STAFF, CY", "payroll": "Main Payroll", "number": "7", "weekly_hours_cap": 20, "contractor": "Bay Contracting"}
+    other = organization({"Office": "Oli Other"}, {"Office": EIGHT_TO_FOUR_THIRTY}, employees={"CY-2": link})
+    employees = {**EMPLOYEES, "CS-1": link}
+    setup_settings(employees, others={"Other Org": other})
+    for company, people in ((COMPANY, crew()), ("Other Org", [Person("Cy Staff", "CY-2", "Office", shift(0))])):
+        source = tmp_path / f"export {company}.xlsx"
+        build_workbook(people, company=company).save(source)
+        process_export(source, tmp_path)
+    result = make_payroll_files(tmp_path, today=NEXT_WEDNESDAY)
+    assert result.contractors == () and not (result.folder / "Main Payroll 2026-03-02.csv").exists()
+    assert any(w.startswith("Left out of Main Payroll: STAFF, CY (7)") for w in result.warnings)
+
+
+def test_with_payroll_runs_a_contractor_file_is_only_in_its_own_runs_folder(tmp_path):
+    cap = {"weekly_hours_cap": 30, "contractor": "Bay Contracting"}
+    other = organization(
+        {"Office": "Oli Other"}, {"Office": EIGHT_TO_FOUR_THIRTY},
+        employees={"OB-1": {"name": "OTHER, BEA", "payroll": "Third Payroll", "number": "5", **cap}},
+    )
+    setup_settings(capped_eve(44), others={"Other Org": other})
+    update_accounting(settings.file_path(), payroll_runs={"EXAMPLE": [COMPANY], "OTHER": ["Other Org"]})
+    for company, people in ((COMPANY, crew()), ("Other Org", [Person("Bea Other", "OB-1", "Office", weekdays())])):
+        source = tmp_path / f"export {company}.xlsx"
+        build_workbook(people, company=company).save(source)
+        process_export(source, tmp_path)
+    example = make_payroll_files(tmp_path, today=NEXT_WEDNESDAY, run="EXAMPLE")
+    other_run = make_payroll_files(tmp_path, today=NEXT_WEDNESDAY, run="OTHER")
+    assert contractor_rows(example.folder / CONTRACTOR_FILE)[0][0][:2] == ("STAFF, EVE", "12")
+    assert contractor_rows(other_run.folder / CONTRACTOR_FILE)[0][0][:2] == ("OTHER, BEA", "5")
+    assert "OTHER, BEA" not in contractor_text(example.folder / CONTRACTOR_FILE)
+    assert "STAFF, EVE" not in contractor_text(other_run.folder / CONTRACTOR_FILE)
+
+
+def test_a_contractor_file_name_too_long_for_a_path_is_checked_like_the_others(returned, monkeypatch):
+    folder, _ = returned
+    setup_settings(capped_eve(44))
+    monkeypatch.setattr(reports, "EXCEL_PATH_LIMIT", len(str(folder / FOLDER)) + 10)
+    with pytest.raises(UnsupportedExport):
+        make_payroll_files(folder, today=NEXT_WEDNESDAY)

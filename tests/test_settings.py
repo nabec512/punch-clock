@@ -547,13 +547,26 @@ PAY = '{"lunch_per_day": 3.0, "period_starts": "2026-03-02"}'
 
 
 def links(
-    employees, payrolls='["Main Payroll", "Second Payroll"]', agencies=TEMP_STAFFING, pay=PAY, paid_by='"Org Inc."'
+    employees, payrolls='["Main Payroll", "Second Payroll"]', agencies=TEMP_STAFFING, pay=PAY, paid_by='"Org Inc."',
+    contractors='["Bay Contracting"]',
 ):
     top = "".join(
-        f', "{key}": {value}' for key, value in (("payrolls", payrolls), ("agencies", agencies), ("agency_pay", pay)) if value
+        f', "{key}": {value}'
+        for key, value in (("payrolls", payrolls), ("agencies", agencies), ("agency_pay", pay), ("contractors", contractors))
+        if value
     )
     sender = f', "agencies_paid_by": {paid_by}' if paid_by else ""
     return '{"organizations": {"Org": {"employees": %s%s}}%s}' % (employees, sender, top)
+
+
+CAPPED = '{"A-1": {"name": "Ann", "payroll": "Main Payroll", "number": "1", %s}}'
+
+
+@pytest.mark.parametrize("cap", ['"30"', "0", "-5", "30.1", "true", "1e-9", "Infinity", "-Infinity", "NaN", "[30]", "null"])
+def test_a_weekly_cap_must_be_a_positive_number_in_quarter_hours(cap):
+    text = links(CAPPED % f'"weekly_hours_cap": {cap}, "contractor": "Bay Contracting"')
+    message = mistake_in_accounting(text)
+    assert "weekly_hours_cap must be the most hours a week the payroll pays them" in message and "Details" not in message
 
 
 def mistake_in_accounting(text):
@@ -567,6 +580,29 @@ def mistake_in_accounting(text):
         settings.load_full()
     assert "Details" not in str(stopped.value)
     return str(stopped.value)
+
+
+def test_a_contractor_has_a_weekly_cap_and_a_company_billed_for_the_rest():
+    write_settings(
+        settings.file_path(),
+        employees={
+            "AL-1": {
+                "name": "LEE, AVERY", "payroll": "Main Payroll", "number": "1001",
+                "weekly_hours_cap": 37.5, "contractor": " bay  CONTRACTING ",
+            },
+            "AL-2": {"name": "LEE, AVERY", "payroll": "Main Payroll", "number": "1001", "weekly_hours_cap": 37.5, "contractor": "Bay Contracting"},
+            "SO-1": {"name": "Sam Ortiz", "payroll": "Main Payroll", "number": "1002"},
+        },
+        payrolls=["Main Payroll"],
+        contractors=["Bay Contracting"],
+    )
+    loaded = settings.load_full()
+    assert loaded.contractors == ("Bay Contracting",)
+    organization = loaded.organization(COMPANY)
+    assert organization.pay_link("AL-1") == settings.PayLink("LEE, AVERY", "Main Payroll", "1001", cap=2250, contractor="Bay Contracting")
+    assert organization.pay_link("AL-2") == organization.pay_link("AL-1")  # the same person under two member codes
+    assert organization.pay_link("SO-1").cap is None and organization.pay_link("SO-1").contractor == ""
+    assert settings.load().contractors == ()  # the shared file doesn't have them
 
 
 def test_who_pays_is_optional():
@@ -621,6 +657,31 @@ def test_each_employee_is_linked_to_a_payroll_number_or_an_agency():
         (links('{"A-1": "Main Payroll"}'), "Org, employees, A-1 should be a list of settings"),
         (links('{"A-1": {"name": "Ann", "payroll": "Main Payroll", "employee_number": "1"}}'), '"employee_number" isn\'t a setting'),
         (links("{}", payrolls='"Main Payroll"'), "payrolls should list names in quotes"),
+        # A contractor has a cap and the company billed for the rest, together.
+        (links(CAPPED % '"weekly_hours_cap": 30'), "weekly_hours_cap needs contractor too"),
+        (links(CAPPED % '"contractor": "Bay Contracting"'), "contractor needs weekly_hours_cap too"),
+        (links(CAPPED % '"weekly_hours_cap": 30, "contractor": "Bay Contractin"'), "\"Bay Contractin\" isn't one of the contractors listed"),
+        (links(CAPPED % '"weekly_hours_cap": 30, "contractor": "Bay Contracting"', contractors=""), 'needs to be listed in "contractors"'),
+        (links("{}", contractors='"Bay Contracting"'), "contractors should list names in quotes"),
+        (links("{}", contractors='["Bay Contracting", "bay  contracting"]'), '"bay  contracting" is listed twice'),
+        (
+            links('{"A-1": {"name": "Ann", "agency": "Temp Staffing Inc.", "weekly_hours_cap": 30, "contractor": "Bay Contracting"}}'),
+            "are for someone paid through a payroll",
+        ),
+        (
+            links(
+                '{"A-1": {"name": "Ann", "payroll": "Main Payroll", "number": "1", "weekly_hours_cap": 30, "contractor": "Bay Contracting"},'
+                ' "A-2": {"name": "Ann", "payroll": "Main Payroll", "number": "1", "weekly_hours_cap": 25, "contractor": "Bay Contracting"}}'
+            ),
+            "are the same person in Main Payroll (number 1), so both need the same weekly_hours_cap and contractor",
+        ),
+        (
+            links(
+                '{"A-1": {"name": "Ann", "payroll": "Main Payroll", "number": "1", "weekly_hours_cap": 30, "contractor": "Bay Contracting"},'
+                ' "A-2": {"name": "Ann", "payroll": "Main Payroll", "number": "1"}}'
+            ),
+            "are the same person in Main Payroll (number 1), so both need the same weekly_hours_cap and contractor",
+        ),
         (links("{}", agencies='["Temp Staffing Inc."]'), "agencies needs each agency's legal_name and contact"),
         (links("{}", agencies='{"Temp": {"legal_name": "Temp Ltd."}}'), 'agencies, Temp needs "contact"'),
         (links("{}", agencies='{"Temp": {"legal_name": " ", "contact": "a@example.com"}}'), "legal_name must be the company name"),
@@ -655,6 +716,11 @@ def test_who_pays_mistakes_are_refused(text, message):
     [
         (section(extra=', "employees": {}'), "Org: employees belongs in the accounting settings file"),
         (section(extra=', "agencies_paid_by": "Org Inc."'), "Org: agencies_paid_by belongs in the accounting settings file"),
+        ('{"organizations": {}, "contractors": ["Bay Contracting"]}', "contractors belongs in the accounting settings file"),
+        (
+            section(extra=', "employees": {"A-1": {"name": "Ann", "payroll": "P", "number": "1", "weekly_hours_cap": 30}}'),
+            "Org: employees belongs in the accounting settings file",
+        ),
         ('{"organizations": {}, "payrolls": [], "accounting_folder": "C:\\\\x"}', "payrolls, accounting_folder belongs in the accounting"),
         (section(extra=', "employee": {}'), '"employee" isn\'t a setting'),
     ],

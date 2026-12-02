@@ -12,6 +12,7 @@ from punch_clock.hours import (
     format_minutes,
     pair_punches,
     week_hours,
+    split_at_cap,
     typed_week_minutes,
     week_hours_from_total,
     weekly_total,
@@ -439,3 +440,20 @@ def test_with_no_schedule_the_scheduled_week_for_a_typed_total_is_40_hours():
     week = week_hours_from_total(42 * 60, typed_week_minutes(days, False))
     assert (week.regular, week.overtime) == (2400, 120)
 
+
+# --- A contractor's cap on the week's paid hours ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "total, cap, expected",
+    [
+        (2760, 2400, (2400, 360)),  # over: the payroll pays the cap and the rest is billed
+        (2400, 2400, (2400, 0)),  # exactly at the cap
+        (1800, 2400, (1800, 0)),  # under it
+        (0, 2400, (0, 0)),
+        (2400, 1800, (1800, 600)),
+    ],
+)
+def test_the_cap_pays_up_to_it_and_bills_the_rest_with_nothing_lost(total, cap, expected):
+    assert split_at_cap(total, cap) == expected
+    assert sum(split_at_cap(total, cap)) == total
