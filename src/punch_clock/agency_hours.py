@@ -25,7 +25,7 @@ from punch_clock.approved_hours import ApprovedEmployee, ApprovedFile
 from punch_clock.assignments import safe_file_name
 from punch_clock.jibble_export import UnsupportedExport
 from punch_clock.payroll_files import is_over, not_over_warning
-from punch_clock.returned_files import check_output, day_label, missing_files, new_folder, read_returned_files, shown_path
+from punch_clock.returned_files import check_output, day_label, missing_files, new_folder, read_returned_files, shown_path, week_label
 from punch_clock.settings import PERIOD_DAYS, Agency, AgencyPay, organization_key
 
 FOLDER_PREFIX = "Agency hours"
@@ -84,7 +84,12 @@ def period_label(start: date) -> str:
 
 
 def _lunch_days(employee: ApprovedEmployee) -> int:
-    """A day off, such as weekend hours, has no lunch."""
+    """A day off, such as weekend hours, has no lunch. With a week total typed by the supervisor the days' hours aren't
+    used, so a scheduled day with punches counts even when its hours were never typed."""
+    if employee.override is not None:
+        if employee.override == 0:
+            return 0
+        return sum(1 for day in employee.days if (day.total or day.punched) and day.full_minutes > 0)
     return sum(1 for day in employee.days if day.total and day.full_minutes > 0)
 
 
@@ -94,6 +99,7 @@ def collect(files: list[ApprovedFile], current: settings.Settings, start: date, 
     problems: list[str] = []
     unlinked: list[str] = []
     people: dict[tuple[str, str], dict] = {}  # by organization and member code
+    overridden: list[str] = []
     for file in sorted(files, key=lambda f: f.start):
         organization = current.organization(file.company)
         agency_staff = []
@@ -115,6 +121,8 @@ def collect(files: list[ApprovedFile], current: settings.Settings, start: date, 
                 (organization_key(file.company), employee.code.casefold()),
                 {"link": link, "employee": employee, "organization": organization, "weeks": {}},
             )
+            if employee.override is not None:
+                overridden.append(f"{link.name} ({week_label(file.start)})")
             person["weeks"][file.start] = AgencyWeek(employee.regular or 0, employee.overtime or 0, _lunch_days(employee))
     if problems:
         raise UnsupportedExport(
@@ -148,6 +156,11 @@ def collect(files: list[ApprovedFile], current: settings.Settings, start: date, 
         for (agency, paid_by), employees in sorted(grouped.items())
     ]
     warnings = missing_files(files, current, weeks)
+    if overridden:
+        warnings.append(
+            "The supervisor typed the week's total instead of using the days' hours for: "
+            f"{', '.join(overridden)}. Their lunch days count each scheduled day with punches, so check them in the file."
+        )
     if unlinked:
         warnings.append(
             "The settings file doesn't say who pays these people, so they're left out. If any of them are with an agency, "

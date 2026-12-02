@@ -13,7 +13,7 @@ from punch_clock.jibble_export import UnsupportedExport
 from punch_clock.payroll_files import last_full_week, make_payroll_files, plain_name, week_choices
 from punch_clock.returned_files import week_label
 from punch_clock.reports import REVIEW_FOLDER, process_export
-from punch_clock.review_workbook import ADJUSTMENT
+from punch_clock.review_workbook import ADJUSTMENT, OVERRIDE, WEEK_TOTAL
 
 NEXT_WEDNESDAY = WEEK_START + timedelta(days=9)
 EIGHT_TO_FOUR_THIRTY = {"start": "08:00", "end": "16:30"}
@@ -112,6 +112,32 @@ def test_hours_come_from_what_the_supervisor_approved(returned):
     sheet.set("Eve Staff", WEEK_START, ADJUSTMENT, -60).save()
     result = make_payroll_files(folder, today=NEXT_WEDNESDAY)
     assert read(result.folder / "Second Payroll 2026-03-02.csv")[1:] == ["STAFF EVE,12,RT,40.00,1", "STAFF EVE,12,OT,5.00,1"]
+
+
+def test_a_typed_week_total_is_paid_as_typed_and_listed_to_check_beside_the_days(returned):
+    folder, week = returned
+    Sheet(review_file(week, "Bea Boss")).set("Eve Staff", WEEK_TOTAL, OVERRIDE, 44).save()  # the days add up to 46
+    result = make_payroll_files(folder, today=NEXT_WEDNESDAY)
+    assert read(result.folder / "Second Payroll 2026-03-02.csv")[1:] == ["STAFF EVE,12,RT,40.00,1", "STAFF EVE,12,OT,4.00,1"]
+    check = [w for w in result.warnings if w.startswith("STAFF, EVE")]
+    assert check == [
+        "STAFF, EVE (Mon Mar 2 to Sun Mar 8, 2026): the supervisor typed 44.00 hours for the week instead of using the days' "
+        "hours; the days add up to 46.00."
+    ]
+    assert "To check:" in result.summary.read_text(encoding="utf-8") and check[0] in result.summary.read_text(encoding="utf-8")
+
+
+def test_a_typed_week_total_of_nothing_leaves_the_person_out_and_says_so(returned):
+    folder, week = returned
+    Sheet(review_file(week, "Bea Boss")).set("Eve Staff", WEEK_TOTAL, OVERRIDE, 0).save()
+    result = make_payroll_files(folder, today=NEXT_WEDNESDAY)
+    assert not (result.folder / "Second Payroll 2026-03-02.csv").exists()
+    assert any("typed 0.00 hours" in w and "anything already keyed in PowerPay for them stays" in w for w in result.warnings)
+
+
+def test_no_week_total_warning_without_a_typed_week_total(returned):
+    folder, _ = returned
+    assert not any("typed" in w for w in make_payroll_files(folder, today=NEXT_WEDNESDAY).warnings)
 
 
 def test_someone_not_linked_stops_it(returned):

@@ -325,6 +325,8 @@ def _headcount_page(pdf, export: WeeklyExport, group: Optional[ReviewGroup], chu
         "All hours on a day off are overtime, and weekend hours set in the settings file have no lunch. "
         "If the week's regular hours are short of the employee's scheduled week (at most 40:00), "
         "overtime makes up the difference first in the week total. "
+        "In the Excel review file a supervisor can instead type the week's total hours, which are then paid as regular "
+        "hours up to the scheduled week and overtime after it, whatever the days add up to. "
         "NR = no recorded timestamp; it does not establish absence. "
         "Full source comparisons are in the validation file.",
         y,

@@ -73,6 +73,8 @@ def build_validation_text(export: WeeklyExport) -> str:
         "Regular = paid minus overtime.",
         "Week totals: if the week's regular hours are short of the scheduled week (the sum of each day's scheduled "
         "hours, at most 40:00), overtime makes up the difference first. Total approved hours don't change.",
+        "A supervisor can instead type a week's total in the Excel review file. It's paid as regular hours up to the "
+        "scheduled week and overtime after it, and the days' hours are then ignored.",
         "Zero is preserved. Blank duration propagates as MISSING, never zero. NR means no timestamp.",
         "Times are displayed in the source timezone with seconds; no schedule times are substituted.",
         "Team Summary dash is interpreted as zero only for reconciliation.",

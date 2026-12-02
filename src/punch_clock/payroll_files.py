@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from punch_clock import archive, settings
-from punch_clock.approved_hours import ApprovedFile
+from punch_clock.approved_hours import ApprovedEmployee, ApprovedFile
 from punch_clock.assignments import safe_file_name
 from punch_clock.jibble_export import UnsupportedExport
 from punch_clock.returned_files import check_output, missing_files, new_folder, read_returned_files, shown_path, week_label
@@ -128,6 +128,7 @@ def collect(
     unlinked: list[str] = []
     problems: list[str] = []
     by_payroll: dict[str, list[PayrollLine]] = {payroll: [] for payroll in payrolls}
+    overridden: list[str] = []
     for file in files:
         organization = current.organization(file.company)
         paid_here = []
@@ -143,6 +144,8 @@ def collect(
             problems += [f"{shown_path(file.path, folder)}:", *(f"  {problem}" for problem in found)]
             continue
         for employee, link in paid_here:
+            if employee.override is not None:
+                overridden.append(_override_warning(employee, link.name, file.start))
             by_payroll[link.payroll].append(
                 PayrollLine(link.name, link.number, employee.regular or 0, employee.overtime or 0, file.company)
             )
@@ -158,7 +161,20 @@ def collect(
             "\n\n" + "\n".join(problems)
         )
     warnings = _numbers_in_two_places(by_payroll)
-    return by_payroll, warnings
+    return by_payroll, warnings + overridden
+
+
+def _override_warning(employee: ApprovedEmployee, name: str, start: date) -> str:
+    """A week total typed by the supervisor is paid as typed, so it's listed to check, beside what the days add up to."""
+    days = employee.days_total
+    shown = "the days' hours are incomplete" if days is None else f"the days add up to {hours_text(days)}"
+    warning = (
+        f"{name} ({week_label(start)}): the supervisor typed {hours_text(employee.override)} hours for the week instead of "
+        f"using the days' hours; {shown}."
+    )
+    if not employee.override:
+        warning += " With no hours they're left out of the file, so anything already keyed in PowerPay for them stays."
+    return warning
 
 
 def _numbers_in_two_places(by_payroll: dict[str, list[PayrollLine]]) -> list[str]:

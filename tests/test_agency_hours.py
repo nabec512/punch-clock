@@ -14,7 +14,7 @@ from punch_clock.agency_workbook import TOTAL as TOTAL_ROW
 from punch_clock.app import agency_summary
 from punch_clock.jibble_export import UnsupportedExport
 from punch_clock.reports import REVIEW_FOLDER, process_export
-from punch_clock.review_workbook import TOTAL
+from punch_clock.review_workbook import OVERRIDE, TOTAL, WEEK_TOTAL
 
 FIRST, SECOND = WEEK_START, WEEK_START + timedelta(days=7)
 PAYDAY = WEEK_START + timedelta(days=16)  # the Wednesday after the period
@@ -322,3 +322,20 @@ def test_the_window_says_where_each_file_goes(returned):
     assert "Done. The agency hours for Mon Mar 2 to Sun Mar 15, 2026 are in this folder:" in text
     assert "Temp Staffing Inc. 2026-03-02 to 2026-03-15.xlsx: 1 employee, to hours@example.com" in text
     assert "Read 6 supervisor files. Lunch is $3.00 for each scheduled day worked." in text
+
+
+def test_a_typed_week_total_gives_the_weeks_hours_and_still_counts_lunch_for_a_day_with_incomplete_punches(tmp_path):
+    setup_settings()
+    first, second = crews()
+    first[0] = Person("Ann Temp", "AT-1", "Paint", week(0, 1, 2, 3) + [(4, "In", "08:00:00", "")])
+    weeks = [make_week(tmp_path, first, FIRST), make_week(tmp_path, second, SECOND)]
+    Sheet(review_files(weeks[0], "Bea Boss")[0]).set("Ann Temp", WEEK_TOTAL, OVERRIDE, 38).save()  # 38 hours
+    result = make_agency_hours(tmp_path, today=PAYDAY)
+    # No hours were typed for Friday, but the week's 38:00 counts, and Friday was worked, so it has lunch like the others.
+    assert rows(result.reports[1][1]) == [("TEMP, ANN", 38, 0, 40, 6, 78, 6, 10, -30)]
+    assert any("TEMP, ANN (Mon Mar 2 to Sun Mar 8, 2026)" in w and "check them in the file" in w for w in result.warnings)
+
+
+def test_no_warning_without_a_typed_week_total(returned):
+    folder, _ = returned
+    assert not any("typed the week's total" in w for w in make_agency_hours(folder, today=PAYDAY).warnings)

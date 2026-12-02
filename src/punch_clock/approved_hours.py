@@ -22,15 +22,18 @@ import openpyxl
 from openpyxl.utils.exceptions import InvalidFileException
 
 from punch_clock import __version__
-from punch_clock.hours import BLOCK_MINUTES, DayHours, format_minutes, overtime_minutes, week_hours
+from punch_clock.hours import (
+    BLOCK_MINUTES, DayHours, WeekHours, format_minutes, overtime_minutes, week_hours, week_hours_from_total,
+)
 from punch_clock.jibble_export import UnsupportedExport
 from punch_clock.review_workbook import (
     ADJUSTMENT, COLUMNS, COMMENT, COMPANY, DATA_COLUMNS, DATA_FORMAT, DATA_SHEET, DATE, EMPLOYEE, FORMAT,
-    MADE_WITH, NOTES, OVERTIME, REGULAR, REVIEW_GROUP, REVIEW_SHEET, REVIEWED, TOTAL, WEEK_START, WEEK_TOTAL,
+    MADE_WITH, NOTES, OVERRIDE, OVERRIDE_MOST_HOURS, OVERTIME, REGULAR, REVIEW_GROUP, REVIEW_SHEET, REVIEWED, TOTAL, WEEK_START, WEEK_TOTAL,
 )
 
 FIRST_READABLE_VERSION = "0.11.0"  # review files from older versions have no data sheet
 DAY_MINUTES = 1440
+READABLE_FORMATS = (1, 2)  # 1 has no Week total override column
 NEEDS_HOURS = "Needs hours"
 
 
@@ -44,6 +47,7 @@ class ApprovedDay:
     typed: bool  # the punches were incomplete, so the supervisor typed the hours
     comment: str
     full_minutes: int = 0  # the scheduled paid hours; zero on a day off, which has no lunch
+    punched: bool = False  # there were punches, complete or not, so the day was worked even if no hours were typed for it
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,13 @@ class ApprovedEmployee:
     total: Optional[int]
     comment: str
     problems: tuple[str, ...] = ()  # this employee's share of the file's problems
+    override: Optional[int] = None  # the week total the supervisor typed, in minutes, which replaces the days' hours
+
+    @property
+    def days_total(self) -> Optional[int]:
+        """What the days add up to, whatever week total was typed, or None while any day has no hours."""
+        totals = [day.total for day in self.days]
+        return None if any(total is None for total in totals) else sum(totals)
 
     @property
     def days_without_hours(self) -> tuple[date, ...]:
@@ -94,6 +105,8 @@ class _Day:
     paid: Optional[int]
     full_minutes: int
     week_full_minutes: int
+    typed_week_minutes: int  # where a typed week total goes from regular to overtime
+    punched: bool  # there were punches that day, complete or not
 
 
 def read_approved_hours(path: str | Path) -> ApprovedFile:
@@ -112,7 +125,7 @@ def read_approved_hours(path: str | Path) -> ApprovedFile:
         )
     about, rows = _read_data_sheet(workbook[DATA_SHEET], path)
     sheet = workbook[REVIEW_SHEET]
-    _check_header(sheet, path)
+    _check_header(sheet, path, about[FORMAT])
     problems: list[str] = []
     employees = []
     for code in dict.fromkeys(row.code for row in rows):
@@ -147,6 +160,7 @@ def _read_data_sheet(sheet, path: Path) -> tuple[dict, list[_Day]]:
         )
     try:
         about = {
+            FORMAT: data_format,
             COMPANY: str(labels[COMPANY] or ""),
             WEEK_START: date.fromisoformat(str(labels[WEEK_START])),
             REVIEW_GROUP: str(labels[REVIEW_GROUP]),
@@ -156,7 +170,7 @@ def _read_data_sheet(sheet, path: Path) -> tuple[dict, list[_Day]]:
         days = [_data_row(row) for row in rows[header + 1 :] if row and row[0] not in (None, "")]
     except (KeyError, StopIteration, TypeError, ValueError) as error:
         raise _refuse_changed(path, "its hidden data sheet can't be read") from error
-    if data_format != DATA_FORMAT or not days or any(day.day - about[WEEK_START] not in _WEEK for day in days):
+    if data_format not in READABLE_FORMATS or not days or any(day.day - about[WEEK_START] not in _WEEK for day in days):
         raise _refuse_changed(path, "its hidden data sheet doesn't add up")
     return about, days
 
@@ -165,7 +179,7 @@ _WEEK = [timedelta(days=offset) for offset in range(7)]
 
 
 def _data_row(row: tuple) -> _Day:
-    code, name, department, day, review_row, week_row, from_punches, incomplete, paid, full, week_full = row[: len(DATA_COLUMNS)]
+    code, name, department, day, review_row, week_row, from_punches, incomplete, paid, full, week_full, *later = row[: len(DATA_COLUMNS)]
     return _Day(
         str(code),
         str(name),
@@ -178,21 +192,29 @@ def _data_row(row: tuple) -> _Day:
         None if paid in (None, "") else int(paid),
         int(full),
         int(week_full),
+        int(later[0]) if later and later[0] not in (None, "") else int(week_full),  # format 1 has neither of these
+        bool(later[1]) if len(later) > 1 and later[1] not in (None, "") else bool(incomplete),
     )
 
 
 HEADER_SEARCH_ROWS = 30  # the column headings are below the title and instructions
 _LABELS = tuple(label for label, _ in COLUMNS)
 # Files made before Reviewed was dropped have it before Notes, and one more line of instructions above the headings.
-_LAYOUTS = (_LABELS, (*_LABELS[: _LABELS.index(NOTES)], REVIEWED, NOTES))
+# Format 1 has no Week total override column.
+_BEFORE_OVERRIDE = tuple(label for label in _LABELS if label != OVERRIDE)
+_LAYOUTS = {
+    2: (_LABELS,),
+    1: (_BEFORE_OVERRIDE, (*_BEFORE_OVERRIDE[: _BEFORE_OVERRIDE.index(NOTES)], REVIEWED, NOTES)),
+}
+_MOST_COLUMNS = max(len(layout) for layouts in _LAYOUTS.values() for layout in layouts)
 
 
-def _check_header(sheet, path: Path) -> None:
+def _check_header(sheet, path: Path, data_format: int) -> None:
     """Finds the column headings, and remembers on the sheet which column each one is in."""
-    for row in sheet.iter_rows(max_row=HEADER_SEARCH_ROWS, max_col=len(_LAYOUTS[-1]), values_only=True):
+    for row in sheet.iter_rows(max_row=HEADER_SEARCH_ROWS, max_col=_MOST_COLUMNS, values_only=True):
         if row and row[0] == EMPLOYEE:
             found = tuple(value for value in row if value is not None)
-            if found in _LAYOUTS:
+            if found in _LAYOUTS[data_format]:
                 sheet.punch_clock_columns = {label: index + 1 for index, label in enumerate(found)}
                 return
             break
@@ -200,7 +222,8 @@ def _check_header(sheet, path: Path) -> None:
 
 
 def _cell(sheet, row: int, label: str):
-    return sheet.cell(row, sheet.punch_clock_columns[label]).value
+    column = sheet.punch_clock_columns.get(label)
+    return None if column is None else sheet.cell(row, column).value
 
 
 def _label(day: _Day) -> str:
@@ -224,10 +247,20 @@ def _read_employee(sheet, path: Path, days: list[_Day], problems: list[str]) -> 
         raise _refuse_changed(path, f"the Week total row for {first.name} has moved")
 
     before = len(problems)
-    approved = [_read_day(sheet, day, problems) for day in days]
+    typed = _cell(sheet, week_row, OVERRIDE)
+    overridden = not _blank(typed)  # a cell of only spaces counts as empty, as it does in the sheet's formulas
+    approved = [_read_day(sheet, day, problems, overridden) for day in days]
     week = week_hours(DayHours((), None, None, None, paid=day.total, full_minutes=d.full_minutes) for day, d in zip(approved, days))
     if week.full_minutes != first.week_full_minutes:
         raise _refuse_changed(path, f"the scheduled week for {first.name} doesn't add up")
+    override = None
+    if overridden:
+        # The typed week total replaces the days' hours. The days are still checked above, so nothing is quietly ignored.
+        override = _override_minutes(typed, f"{first.name}, Week total", problems)
+        week = (
+            WeekHours(None, None, None, None, first.typed_week_minutes)
+            if override is None else week_hours_from_total(override, first.typed_week_minutes)
+        )
     # A day already listed would only be listed again here, less clearly.
     if len(problems) == before:
         for label, minutes in ((REGULAR, week.regular), (OVERTIME, week.overtime), (TOTAL, week.paid)):
@@ -243,10 +276,12 @@ def _read_employee(sheet, path: Path, days: list[_Day], problems: list[str]) -> 
         week.paid,
         _text(_cell(sheet, week_row, COMMENT)),
         tuple(problems[before:]),
+        override,
     )
 
 
-def _read_day(sheet, day: _Day, problems: list[str]) -> ApprovedDay:
+def _read_day(sheet, day: _Day, problems: list[str], overridden: bool = False) -> ApprovedDay:
+    """``overridden``: the supervisor typed the week total, so incomplete punches need no hours typed for the day."""
     where = f"{day.name}, {_day_label(day.day)}"
     adjustment_cell = _cell(sheet, day.row, ADJUSTMENT)
     comment = _text(_cell(sheet, day.row, COMMENT))
@@ -257,23 +292,24 @@ def _read_day(sheet, day: _Day, problems: list[str]) -> ApprovedDay:
         typed = _cell(sheet, day.row, TOTAL)
         total = None
         if _blank(typed):
-            problems.append(f"{where}: the punches are incomplete and no hours were typed in Total approved hours.")
+            if not overridden:
+                problems.append(f"{where}: the punches are incomplete and no hours were typed in Total approved hours.")
         else:
             total = _typed_hours(typed, where, problems)
         regular, overtime = _split(total, day.full_minutes)
-        return ApprovedDay(day.day, total, regular, overtime, 0, True, comment, day.full_minutes)
+        return ApprovedDay(day.day, total, regular, overtime, 0, True, comment, day.full_minutes, day.punched)
 
     adjustment = _adjustment(adjustment_cell, day.paid or 0, where, problems)
     total = (day.paid or 0) + (adjustment or 0)
     regular, overtime = _split(total, day.full_minutes)
     if adjustment is None:
         # The adjustment can't be used, so neither can the day's hours. They aren't compared either.
-        return ApprovedDay(day.day, None, None, None, 0, False, comment, day.full_minutes)
+        return ApprovedDay(day.day, None, None, None, 0, False, comment, day.full_minutes, day.punched)
     # Without punches or an adjustment, the cells are blank rather than zero.
     blank = not day.from_punches and _blank(adjustment_cell)
     for label, minutes in ((REGULAR, regular), (OVERTIME, overtime), (TOTAL, total)):
         _compare(sheet, day.row, label, "" if blank else minutes, where, problems)
-    return ApprovedDay(day.day, total, regular, overtime, adjustment, False, comment, day.full_minutes)
+    return ApprovedDay(day.day, total, regular, overtime, adjustment, False, comment, day.full_minutes, day.punched)
 
 
 def _split(total: Optional[int], full_minutes: int) -> tuple[Optional[int], Optional[int]]:
@@ -340,6 +376,25 @@ def _typed_hours(value, where: str, problems: list[str]) -> Optional[int]:
     return whole
 
 
+def _override_minutes(value, where: str, problems: list[str]) -> Optional[int]:
+    """The week total the supervisor typed, as a number of hours in steps of 0.25, in minutes. Pasting gets around the
+    cell's own check, so it's checked again."""
+    hours = value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    if hours is not None and 0 <= hours <= OVERRIDE_MOST_HOURS and abs(hours * 4 - round(hours * 4)) < 1e-9:
+        return round(hours * 4) * BLOCK_MINUTES
+    if isinstance(value, str):
+        problem = f'is text, not a number of hours. Type it as a number, such as 42.5'
+    elif hours is None:
+        problem = "is a time, not a number of hours. Type the hours as a number, such as 42.5, not as 42:30"
+    else:
+        problem = (
+            f"isn't from 0 to {OVERRIDE_MOST_HOURS} hours in steps of 0.25, such as 40 or 42.5"
+        )
+    shown = f"{value} hours" if hours is not None else _shown(value)
+    problems.append(f"{where}: the week total override, {shown}, {problem}.")
+    return None
+
+
 def _shown(value) -> str:
     if isinstance(value, str):
         return f'"{value}"' if value else "nothing"
@@ -361,6 +416,6 @@ def _compare(sheet, row: int, label: str, expected, where: str, problems: list[s
     if not agrees:
         wanted = format_minutes(expected) if isinstance(expected, int) else (f'"{expected}"' if expected else "nothing")
         problems.append(
-            f"{where}: {label} shows {_shown(saved)}, but the adjustments and the pay rules give {wanted}. "
+            f"{where}: {label} shows {_shown(saved)}, but the adjustments, any week total override and the pay rules give {wanted}. "
             "A locked cell may have been changed, or the file wasn't saved in Excel. Make changes with the Adjustment instead."
         )

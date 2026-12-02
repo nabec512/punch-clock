@@ -120,6 +120,22 @@ def week_hours(days: Iterable[DayHours]) -> WeekHours:
     return WeekHours(regular + made_up, overtime - made_up, regular + overtime, made_up, full)
 
 
+def typed_week_minutes(days: Iterable[DayHours], has_schedule: bool) -> int:
+    """The scheduled week a typed week total is split at: the sum of the employee's scheduled days, however long it is,
+    or 40 hours for someone with no schedule. Unlike ``week_full_minutes`` it isn't stopped at 40 hours."""
+    return sum(day.full_minutes for day in days) if has_schedule else WEEK_MINUTES
+
+
+def week_hours_from_total(total: int, scheduled_minutes: int) -> WeekHours:
+    """A week whose total a supervisor typed, instead of the days': regular hours up to the scheduled week, the rest overtime.
+
+    The days' own hours are then ignored. ``scheduled_minutes`` comes from ``typed_week_minutes``, so with a 45-hour
+    schedule a typed 50 hours is 45 regular and 5 overtime.
+    """
+    regular = min(total, scheduled_minutes)
+    return WeekHours(regular, total - regular, total, 0, scheduled_minutes)
+
+
 def made_up_minutes(regular: int, overtime: int, full_minutes: int) -> int:
     """Overtime moved to regular hours, so a short day elsewhere in the week doesn't leave the week short."""
     return min(overtime, max(0, full_minutes - regular))

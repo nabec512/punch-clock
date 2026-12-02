@@ -20,28 +20,32 @@ from xlsxwriter.utility import xl_rowcol_to_cell
 from punch_clock.assignments import ReviewGroup
 from punch_clock import __version__
 from punch_clock.hours import (
-    BLOCK_MINUTES, MADE_UP_NOTE, OVERTIME_STARTS_MINUTES, clock_time, format_minutes, gap_minutes, week_full_minutes, week_hours,
+    BLOCK_MINUTES, MADE_UP_NOTE, OVERTIME_STARTS_MINUTES, clock_time, format_minutes, gap_minutes, typed_week_minutes,
+    week_full_minutes, week_hours,
 )
 from punch_clock.jibble_export import DayRecord, Employee, WeeklyExport
 
 REVIEW_SHEET = "Review"
 PUNCH_SHEET = "Punches"
 DATA_SHEET = "Punch Clock data"
-DATA_FORMAT = 1  # raise when the data sheet changes in a way an older reader would misread
+DATA_FORMAT = 2  # raise when the data sheet or the review sheet's layout changes in a way an older reader would misread
+# 2: the Week total override column on the Review sheet; files with format 1 are still read
 
 EMPLOYEE, DATE, CLOCK_IN, CLOCK_OUT, GROSS, LUNCH, NET = (
     "Employee", "Date", "Clock in", "Clock out", "Gross", "Lunch deduction", "Net",
 )
-ADJUSTMENT, REGULAR, OVERTIME, TOTAL, COMMENT, NOTES = (
-    "Adjustment (minutes)", "Regular hours", "Overtime hours", "Total approved hours", "Comment", "Notes",
+ADJUSTMENT, REGULAR, OVERTIME, TOTAL, OVERRIDE, COMMENT, NOTES = (
+    "Adjustment (minutes)", "Regular hours", "Overtime hours", "Total approved hours", "Week total override", "Comment", "Notes",
 )
 REVIEWED = "Reviewed"  # a column before Notes in files made before it was dropped, which can still be read back
 WEEK_TOTAL = "Week total"
 INCOMPLETE = "Incomplete"
+OVERRIDE_NOTE = "Week total typed by the supervisor, so the days' hours aren't used: regular hours up to the scheduled week, the rest overtime."
+OVERRIDE_MOST_HOURS = 100  # a typed week total is a number of hours up to this, in steps of 0.25
 
 COLUMNS = [
     (EMPLOYEE, 34), (DATE, 12), (CLOCK_IN, 10), (CLOCK_OUT, 10), (GROSS, 11), (LUNCH, 11), (NET, 11),
-    (ADJUSTMENT, 12), (REGULAR, 11), (OVERTIME, 11), (TOTAL, 14), (COMMENT, 30), (NOTES, 44),
+    (ADJUSTMENT, 12), (REGULAR, 11), (OVERTIME, 11), (TOTAL, 14), (OVERRIDE, 13), (COMMENT, 30), (NOTES, 44),
 ]
 COLUMN = {label: index for index, (label, _) in enumerate(COLUMNS)}
 
@@ -60,6 +64,10 @@ INSTRUCTIONS = [
     "All hours on a day off, such as the weekend, are overtime. An adjustment or typed hours change it too.",
     "If the week's regular hours come to less than the employee's scheduled week (at most 40:00), overtime makes up "
     "the difference first, so the Week total row can show more regular and less overtime than the days added up.",
+    "To set a whole week at once instead, type the week's total as a number of hours in the yellow Week total override cell "
+    "in the Week total row, in steps of 0.25, for example 40 or 42.5 (not 42:30). Regular hours are then paid up to the "
+    "employee's scheduled week (40 hours with no schedule) and the rest is overtime. The days' hours aren't used, even if "
+    "their punches are incomplete, but a mistake on a day still has to be fixed. Clear the cell to go back to the days.",
     "When everyone is done, save this file and return it to accounting.",
 ]
 HEADER_ROW = len(INSTRUCTIONS) + 2  # zero-based, below the title, week and instructions
@@ -69,6 +77,7 @@ FORMAT, COMPANY, WEEK_START, REVIEW_GROUP, MADE_WITH = "Format", "Company", "Wee
 DATA_COLUMNS = (
     "Member code", "Name", "Department", "Date", "Review row", "Week total row", "Hours from punches",
     "Punches incomplete", "Paid minutes", "Scheduled minutes", "Week scheduled minutes",
+    "Scheduled minutes for a typed week total", "Punches",  # format 2 on; a format 1 file has neither
 )
 
 
@@ -115,6 +124,8 @@ def _formats(workbook) -> dict:
         "edit_text": make({**edit, "text_wrap": True}),
         "edit_number": make({**edit, "num_format": "+0;-0;0", "align": "right"}),
         "edit_hours": make({**edit, "num_format": "[h]:mm", "align": "right", "bg_color": "#F8C98B"}),
+        "edit_week": make({**edit, "num_format": "0.00", "align": "right", "top": 2}),
+        "overridden": make({"font_color": "#9AA5AB", "bg_color": "#F4F4F4"}),
         "total": make(total),
         "total_wrap": make({**total, "text_wrap": True, "indent": 1}),
         "total_duration": make({**total, **duration, "valign": "top"}),
@@ -247,6 +258,7 @@ def _write_day(sheet, formats, employee: Employee, record: DayRecord, row: int) 
         else:
             sheet.write_blank(row, COLUMN[label], None, formats["duration"])
 
+    sheet.write_blank(row, COLUMN[OVERRIDE], None, formats["text"])
     sheet.write_blank(row, COLUMN[COMMENT], None, formats["edit_text"])
     # From the total, so a supervisor's adjustment or typed hours count. In whole minutes, as times are fractions of a day.
     sheet.write_formula(
@@ -331,6 +343,11 @@ def _write_week_total(sheet, formats, export, employee: Employee, first: int, ro
     )
     blanks = "+".join(f"COUNTBLANK({cell})" for cell in needs_hours)
     week = week_hours(days)
+    override = xl_rowcol_to_cell(row, COLUMN[OVERRIDE])
+    # Typed in hours, so minutes are 60 times that. A cell with only spaces counts as empty, as the reader sees it.
+    typed = f"ROUND({override}*60,0)"
+    unused = f"LEN(TRIM({override}))=0"
+    scheduled = typed_week_minutes(days, _has_schedule(employee, export))  # written in as a number, as the hours rules use it
     # Overtime first makes up any regular hours the week is short of. In whole minutes, as times are fractions of a day.
     regular = f"ROUND(SUM({column_range(REGULAR)})*1440,0)"
     overtime = f"ROUND(SUM({column_range(OVERTIME)})*1440,0)"
@@ -340,22 +357,59 @@ def _write_week_total(sheet, formats, export, employee: Employee, first: int, ro
         (OVERTIME, f"({overtime}-{made_up})/1440", week.overtime),
         (TOTAL, f"SUM({column_range(TOTAL)})", week.paid),
     )
+    # A typed week total replaces them all: regular up to the scheduled week, the rest overtime (hours.week_hours_from_total).
+    from_override = {
+        REGULAR: f"MIN({typed},{scheduled})/1440",
+        OVERTIME: f"MAX(0,{typed}-{scheduled})/1440",
+        TOTAL: f"{typed}/1440",
+    }
     for label, expression, minutes in totals:
         if needs_hours:
-            formula, cached = f'=IF({blanks}>0,"Needs hours",{expression})', "Needs hours"
+            formula, cached = f'IF({blanks}>0,"Needs hours",{expression})', "Needs hours"
         else:
-            formula, cached = f"={expression}", minutes / 1440
-        sheet.write_formula(row, COLUMN[label], formula, formats["week_hours"], cached)
+            formula, cached = expression, minutes / 1440
+        sheet.write_formula(
+            row, COLUMN[label], f'=IF({unused},{formula},{from_override[label]})', formats["week_hours"], cached
+        )
+    sheet.write_blank(row, COLUMN[OVERRIDE], None, formats["edit_week"])
+    sheet.data_validation(
+        row, COLUMN[OVERRIDE], row, COLUMN[OVERRIDE],
+        {
+            "validate": "custom",
+            "value": (
+                f"=AND(ISNUMBER({override}),{override}>=0,{override}<={OVERRIDE_MOST_HOURS},"
+                f"{override}*4=ROUND({override}*4,0))"
+            ),
+            "input_title": "Week total override",
+            "input_message": "Hours for the whole week, as a number like 40 or 42.5. Leave empty to use the days.",
+            "error_title": "Week total override",
+            "error_message": (
+                "Type the week's total as a number of hours, from 0 to 100 in steps of 0.25, for example 40 or 42.5. "
+                "Clear the cell to use the days."
+            ),
+        },
+    )
+    # The days' hours aren't used while a week total is typed, so they're greyed, and so is the total of their adjustments.
+    typed_cell = xl_rowcol_to_cell(row, COLUMN[OVERRIDE], row_abs=True, col_abs=True)
+    greyed = {"type": "formula", "criteria": f"=LEN(TRIM({typed_cell}))>0", "format": formats["overridden"]}
+    sheet.conditional_format(first, COLUMN[ADJUSTMENT], last, COLUMN[TOTAL], greyed)
+    sheet.conditional_format(row, COLUMN[ADJUSTMENT], row, COLUMN[ADJUSTMENT], greyed)
     sheet.write_blank(row, COLUMN[COMMENT], None, formats["edit_text"])
     # h:mm built by hand, as TEXT's duration codes differ between languages of Excel.
     shown = f'INT({made_up}/60)&":"&TEXT(MOD({made_up},60),"00")'
     note = f'IF({made_up}>0,{shown}&"{MADE_UP_NOTE.format(made_up="", full=format_minutes(week.full_minutes))}","")'
     if needs_hours:
         incomplete = "Some punches are incomplete. Enter their hours to work out these totals."
-        sheet.write_formula(row, COLUMN[NOTES], f'=IF({blanks}>0,"{incomplete}",{note})', formats["total_wrap"], incomplete)
+        sheet.write_formula(row, COLUMN[NOTES], f'=IF({unused},IF({blanks}>0,"{incomplete}",{note}),"{OVERRIDE_NOTE}")', formats["total_wrap"], incomplete)
     else:
         cached = MADE_UP_NOTE.format(made_up=format_minutes(week.made_up), full=format_minutes(week.full_minutes))
-        sheet.write_formula(row, COLUMN[NOTES], f"={note}", formats["total_wrap"], cached if week.made_up else "")
+        sheet.write_formula(
+            row, COLUMN[NOTES], f'=IF({unused},{note},"{OVERRIDE_NOTE}")', formats["total_wrap"], cached if week.made_up else ""
+        )
+
+
+def _has_schedule(employee: Employee, export: WeeklyExport) -> bool:
+    return any(employee.days[d].schedule is not None for d in export.dates)
 
 
 def _write_punch_sheet(workbook, formats, export: WeeklyExport, group: ReviewGroup) -> None:
@@ -399,7 +453,8 @@ def _write_data_sheet(workbook, export: WeeklyExport, group: ReviewGroup, days: 
         values = (
             day.employee.code, day.employee.name, day.employee.department, day.record.day.isoformat(), day.row,
             day.week_row, int(bool(hours.sessions) and hours.gross is not None), int(hours.gross is None),
-            hours.paid, hours.full_minutes, week_full_minutes(week),
+            hours.paid, hours.full_minutes, week_full_minutes(week), typed_week_minutes(week, _has_schedule(day.employee, export)),
+            len(day.record.punches),
         )
         for column, value in enumerate(values):
             if value is None:

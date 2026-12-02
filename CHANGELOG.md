@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.0
+
+- **Week total override.** Supervisors can type a whole week's total hours in the new yellow **Week total override** cell on an employee's Week total row, instead of making many adjustments. It's a plain number of hours in steps of 0.25, like `40` or `42.5`, up to 100. Regular hours are then paid up to the employee's scheduled week (the sum of their scheduled days, whatever its length; 40 hours with no schedule) and the rest is overtime, so a typed 50 on a 45-hour schedule is 45 regular and 5 overtime. The days' hours and the total of their adjustments are ignored and greyed, and mistakes on the days still have to be fixed. A typed total also replaces hours that would have to be typed for incomplete punches. Clear the cell to use the days again. A total that isn't a number in quarter hours, or is over 100, or was typed as text or a time, is listed and stops payroll until fixed. The payroll summary lists each typed week under "To check", beside what the days add up to, and says that a typed 0 leaves the person out of the file. Review files made by 0.11.0 can still be read.
+- Agency hours: for a week with a typed total, each scheduled day with punches counts as a lunch day even if no hours were typed for it, and none count when the total is 0. The files warn accounting to check lunch days for those weeks.
+- An older version asks for an update when it's given a review file made by this one.
+
 ## 0.11.0
 
 The first part of preparing hours for payroll and for staffing agencies.

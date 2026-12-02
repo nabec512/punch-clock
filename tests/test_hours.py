@@ -12,6 +12,8 @@ from punch_clock.hours import (
     format_minutes,
     pair_punches,
     week_hours,
+    typed_week_minutes,
+    week_hours_from_total,
     weekly_total,
 )
 
@@ -382,3 +384,58 @@ def test_an_incomplete_week_has_no_totals():
     days[1] = calculate_day(day((8, 0, 0), date=(2026, 3, 3)), schedule=DAY_SHIFT)
     week = week_hours(days)
     assert (week.regular, week.overtime, week.paid, week.made_up) == (None, None, None, None)
+
+
+# --- A week total typed by the supervisor ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    "total, full, expected",
+    [
+        (1800, 2400, (1800, 0)),  # under the scheduled week: all regular
+        (2400, 2400, (2400, 0)),  # exactly the scheduled week
+        (2700, 2400, (2400, 300)),  # over it: the rest is overtime
+        (1200, 1200, (1200, 0)),  # a part-time schedule
+        (1500, 1200, (1200, 300)),
+        (300, 0, (0, 300)),  # no scheduled hours: all overtime
+        (0, 2400, (0, 0)),
+    ],
+)
+def test_a_typed_week_total_is_regular_up_to_the_scheduled_week_and_overtime_after(total, full, expected):
+    week = week_hours_from_total(total, full)
+    assert (week.regular, week.overtime) == expected
+    assert (week.paid, week.made_up, week.full_minutes) == (total, 0, full)
+
+
+def test_a_typed_week_total_matches_the_day_rules_for_a_schedule_of_40_hours_or_less():
+    weeks = [
+        scheduled_week((19, 30), (19, 30), (19, 30), (13, 30), (17, 30)),
+        scheduled_week((17, 0), (16, 30), (16, 30), (16, 30), (16, 30)),
+        scheduled_week((17, 30), (16, 30), (12, 30)),
+        scheduled_week((17, 30), (17, 30), (17, 30), (13, 0), schedule=LONG_SHIFT),
+    ]
+    days = scheduled_week((16, 30), (16, 30), (16, 30), (16, 30), (12, 30))
+    days[5] = weekend_day((7, 30, 0), (12, 30, 0))
+    for week_days in (*weeks, days):
+        by_days = week_hours(week_days)
+        typed = week_hours_from_total(by_days.paid, typed_week_minutes(week_days, True))
+        assert (typed.regular, typed.overtime, typed.paid) == (by_days.regular, by_days.overtime, by_days.paid)
+
+
+def test_the_scheduled_week_for_a_typed_total_is_the_sum_of_the_scheduled_days_even_over_40_hours():
+    days = [calculate_day([], schedule=Schedule(time(7, 0), time(16, 30), frozenset(range(5))) , day_off=False) for _ in range(5)]
+    days += [calculate_day([], schedule=Schedule(time(7, 0), time(16, 30)), day_off=True)] * 2
+    assert sum(day.full_minutes for day in days) == 5 * 540  # 45 hours
+    scheduled = typed_week_minutes(days, True)
+    assert scheduled == 2700
+    assert week_hours(days).full_minutes == 2400  # the days' own rule stops at 40 hours
+    week = week_hours_from_total(50 * 60, scheduled)
+    assert (week.regular, week.overtime) == (2700, 300)  # 45 regular, 5 overtime
+
+
+def test_with_no_schedule_the_scheduled_week_for_a_typed_total_is_40_hours():
+    days = [calculate_day([]) for _ in range(7)]  # every day counts as a full day
+    assert typed_week_minutes(days, False) == 2400
+    week = week_hours_from_total(42 * 60, typed_week_minutes(days, False))
+    assert (week.regular, week.overtime) == (2400, 120)
+

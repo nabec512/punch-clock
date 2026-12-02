@@ -22,6 +22,7 @@ from punch_clock.review_workbook import (
     DATE,
     EMPLOYEE,
     INCOMPLETE,
+    OVERRIDE,
     OVERTIME,
     REGULAR,
     TOTAL,
@@ -604,3 +605,55 @@ def test_adjustments_and_typed_hours_go_in_15_minute_steps(tmp_path):
 def test_only_the_names_are_frozen_so_the_instructions_scroll_away(processed):
     view = Sheet(review_file(processed, "Bea Boss")).sheet.sheet_view
     assert view.pane.ySplit is None and view.pane.xSplit == 1
+
+
+def test_only_the_week_rows_override_cell_is_unlocked(processed):
+    sheet = Sheet(review_file(processed, "Bea Boss"))
+    locked = lambda row: sheet.sheet.cell(row, sheet.columns[OVERRIDE]).protection.locked
+    assert not locked(sheet.row_for("Ann Painter", WEEK_TOTAL))
+    assert locked(sheet.row_for("Ann Painter", MONDAY)) and locked(sheet.row_for("Ann Painter", date(2026, 3, 8)))
+    columns = list(sheet.columns)
+    assert columns[columns.index(TOTAL) + 1] == OVERRIDE
+
+
+def test_the_week_total_override_is_in_hours_in_quarter_hours_up_to_100(processed):
+    sheet = Sheet(review_file(processed, "Bea Boss"))
+    cell = sheet.sheet.cell(sheet.row_for("Ann Painter", WEEK_TOTAL), sheet.columns[OVERRIDE])
+    rule = {str(v.sqref): v for v in sheet.sheet.data_validations.dataValidation}[cell.coordinate]
+    c = cell.coordinate
+    assert rule.formula1 == f"AND(ISNUMBER({c}),{c}>=0,{c}<=100,{c}*4=ROUND({c}*4,0))"
+    assert "number of hours" in rule.error and "40 or 42.5" in rule.error
+    assert cell.number_format == "0.00"
+
+
+def test_the_week_formulas_switch_to_the_override_and_cached_values_are_unchanged(tmp_path):
+    _, formulas, values = _weekend_file(tmp_path, _short_thursday())
+    total = formulas.row_for("Ann", WEEK_TOTAL)
+    override = formulas.sheet.cell(total, formulas.columns[OVERRIDE]).coordinate
+    for label in (REGULAR, OVERTIME, TOTAL):
+        assert f"=IF(LEN(TRIM({override}))=0," in formulas.sheet.cell(total, formulas.columns[label]).value
+    assert f'=IF(LEN(TRIM({override}))=0,' in formulas.sheet.cell(total, formulas.columns["Notes"]).value
+    # Typed in hours, the week's regular hours stop at the scheduled 40:00 (2400 minutes), and the rest is overtime.
+    assert f"MIN(ROUND({override}*60,0),2400)" in formulas.sheet.cell(total, formulas.columns[REGULAR]).value
+    assert f"MAX(0,ROUND({override}*60,0)-2400)" in formulas.sheet.cell(total, formulas.columns[OVERTIME]).value
+    minutes = {label: round(_as_minutes(values.cell(total, formulas.columns[label]).value)) for label in (REGULAR, OVERTIME, TOTAL)}
+    assert minutes == {REGULAR: 2400, OVERTIME: 420, TOTAL: 2820}  # blank override: as before
+    assert values.cell(total, formulas.columns[OVERRIDE]).value is None
+
+
+def test_the_days_and_their_adjustment_total_are_greyed_while_a_week_total_is_typed(processed):
+    sheet = Sheet(review_file(processed, "Bea Boss"))
+    total = sheet.row_for("Ann Painter", WEEK_TOTAL)
+    typed = sheet.sheet.cell(total, sheet.columns[OVERRIDE]).coordinate
+    greyed = {
+        str(rule_range.sqref): rules[0].formula[0]
+        for rule_range, rules in sheet.sheet.conditional_formatting._cf_rules.items()
+        if rules[0].formula and "LEN(TRIM(" in rules[0].formula[0]
+    }
+    assert greyed[f"H{total - 7}:K{total - 1}"] == f"LEN(TRIM(${typed[0]}${typed[1:]}))>0"  # the seven days
+    assert greyed[sheet.sheet.cell(total, sheet.columns[ADJUSTMENT]).coordinate] == greyed[f"H{total - 7}:K{total - 1}"]
+
+
+def test_the_week_total_override_is_explained_in_the_file(processed):
+    text = " ".join(str(c) for row in openpyxl.load_workbook(review_file(processed, "Bea Boss"))["Review"].iter_rows(max_row=14, values_only=True) for c in row if c)
+    assert "Week total override" in text and "15-minute steps" in text
