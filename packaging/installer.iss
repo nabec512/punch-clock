@@ -9,6 +9,12 @@
 AppId={{84A244EC-00FB-4D9D-B075-4AA12B0EA799}
 AppName=Punch Clock
 AppVersion={#AppVersion}
+AppPublisher=Punch Clock
+; Windows version information on the installer itself.
+VersionInfoVersion={#AppVersion}
+VersionInfoDescription=Punch Clock setup
+VersionInfoProductName=Punch Clock
+VersionInfoProductVersion={#AppVersion}
 DefaultDirName={autopf}\Punch Clock
 DefaultGroupName=Punch Clock
 DisableProgramGroupPage=yes
