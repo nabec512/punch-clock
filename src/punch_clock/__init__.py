@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-__version__ = "0.12.0"
+__version__ = "0.14.0"
 
 
 def version_numbers(text: str) -> Optional[tuple[int, int, int]]:
