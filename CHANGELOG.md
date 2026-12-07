@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.1
+
+- Fixed: review spreadsheets made by 0.11.0 couldn't be read back since 0.12.0. Receiving them, payroll files and agency hours said the file had been changed, as its hidden data sheet couldn't be read. The files were fine and don't need any changes.
+
 ## 0.13.0
 
 Add Windows identity metadata to the exe and the installer

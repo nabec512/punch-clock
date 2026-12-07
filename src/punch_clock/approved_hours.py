@@ -34,6 +34,7 @@ from punch_clock.review_workbook import (
 FIRST_READABLE_VERSION = "0.11.0"  # review files from older versions have no data sheet
 DAY_MINUTES = 1440
 READABLE_FORMATS = (1, 2)  # 1 has no Week total override column
+FORMAT_1_DATA_COLUMNS = DATA_COLUMNS[:11]  # format 1's data sheet ends at Week scheduled minutes
 NEEDS_HOURS = "Needs hours"
 
 
@@ -166,7 +167,8 @@ def _read_data_sheet(sheet, path: Path) -> tuple[dict, list[_Day]]:
             REVIEW_GROUP: str(labels[REVIEW_GROUP]),
             MADE_WITH: str(labels[MADE_WITH]),
         }
-        header = next(index for index, row in enumerate(rows) if row and tuple(row[: len(DATA_COLUMNS)]) == DATA_COLUMNS)
+        columns = FORMAT_1_DATA_COLUMNS if data_format == 1 else DATA_COLUMNS
+        header = next(index for index, row in enumerate(rows) if row and tuple(row[: len(columns)]) == columns)
         days = [_data_row(row) for row in rows[header + 1 :] if row and row[0] not in (None, "")]
     except (KeyError, StopIteration, TypeError, ValueError) as error:
         raise _refuse_changed(path, "its hidden data sheet can't be read") from error

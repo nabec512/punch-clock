@@ -100,7 +100,10 @@ def as_format_1(path, reviewed=False):
     sheet = workbook["Review"]
     header = next(row[0].row for row in sheet.iter_rows() if row[0].value == EMPLOYEE)
     sheet.delete_cols(next(cell.column for cell in sheet[header] if cell.value == OVERRIDE))
-    next(r for r in workbook[DATA_SHEET].iter_rows() if r[0].value == "Format")[1].value = 1
+    data = workbook[DATA_SHEET]
+    next(r for r in data.iter_rows() if r[0].value == "Format")[1].value = 1
+    later = next(cell.column for row in data.iter_rows() for cell in row if cell.value == "Scheduled minutes for a typed week total")
+    data.delete_cols(later, 2)  # format 1 had neither this column nor Punches
     if reviewed:
         notes = next(cell.column for cell in sheet[header] if cell.value == NOTES)
         sheet.insert_cols(notes)
